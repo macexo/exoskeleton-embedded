@@ -26,18 +26,12 @@ imu_status_t imu_read_register(const imu_device_t *imu, uint8_t reg, uint8_t *va
     return IMU_OK;
 }
 
-/* Start here: call the worked read rather than constructing a new transfer. */
 imu_status_t imu_check_identity(const imu_device_t *imu)
 {
     if (!valid_device(imu)) {
         return IMU_ERROR_ARGUMENT;
     }
-    /* TODO 1:
-     * - Declare a uint8_t to hold identity and an imu_status_t for the result.
-     * - Call imu_read_register() with register 0x0F and the output's address.
-     * - Return any read error immediately.
-     * - Return IMU_OK for 0x6C; otherwise return IMU_ERROR_IDENTITY.
-     */
+
     uint8_t identity=0;
     imu_status_t result;
     
@@ -49,7 +43,7 @@ imu_status_t imu_check_identity(const imu_device_t *imu)
     return IMU_ERROR_IDENTITY;
 }
 
-/* Next: adapt the worked read to send a register address and its new value. */
+
 imu_status_t imu_write_register(const imu_device_t *imu, uint8_t reg, uint8_t value)
 {
     if (!valid_device(imu) || reg > 0x7fu) {
