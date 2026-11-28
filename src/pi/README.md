@@ -99,6 +99,9 @@ data collection while parts are not working:
 - The loop starts once any joint has a full window and keeps running.
 - Missing or stale joints have their model input zero-filled, as in dry-run,
   and receive zero torque. The other joints keep model output.
+- A joint whose IMU streams but whose motor is absent (e.g. knees without
+  motors) keeps its real IMU data; only its angle is zero-filled, and
+  `<joint>_enc_rad` stays blank. It still receives zero torque.
 - Each row's `degraded_joints` says which joints and why, so these rows can be
   filtered out later.
 - A recovered joint resumes after a fresh 1.87 s window, and its smoothing

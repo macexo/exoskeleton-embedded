@@ -105,9 +105,10 @@ TORQUE_CLAMP_NM = 7.0
 DRY_RUN = False
 
 # Bench data collection (--allow-degraded): keep running when joints are
-# missing or stale instead of broadcasting ESTOP. Their model inputs are
-# zero-filled as in dry-run, their torque is zero, other joints keep model
-# output, and degraded_joints is logged. Off by default for real tests.
+# missing or stale instead of broadcasting ESTOP. Missing IMU windows are
+# zero-filled as in dry-run; a live IMU without motor feedback keeps its real
+# data with a zero-filled angle. Degraded joints get zero torque, other joints
+# keep model output, and degraded_joints is logged. Off by default for real tests.
 ALLOW_DEGRADED = False
 
 # EMA smoothing of the final torque (post scale, post clamp). Set to None to
@@ -236,6 +237,7 @@ def make_joint_state():
         "samples":         deque(maxlen=RAW_BUFFER_LEN),
         "motor":           None,
         "current_setpoint": None,  # (A, monotonic s) of the latest STM32 setpoint
+        "encoder_fallback": False,  # --allow-degraded: samples hold a zero-filled angle
         # Diagnostics: track recent inter-arrival times so we can verify the
         # actual incoming rate at runtime. ~1 s of history is plenty.
         "intervals_ms":    deque(maxlen=256),
@@ -339,6 +341,18 @@ def _process_msg(msg: can.Message):
             joint["intervals_ms"].clear()
             joint["last_pair_t_s"] = None
         encoder = _encoder_for_pair(node, now)
+        if ALLOW_DEGRADED:
+            # Keep a live IMU without motor feedback: zero-fill its angle while the
+            # joint stays degraded (zero torque). Switching between real and
+            # zero-filled angles starts a fresh window rather than a mixed one.
+            fallback = encoder is None
+            if fallback != joint["encoder_fallback"]:
+                joint["samples"].clear()
+                joint["intervals_ms"].clear()
+                joint["last_pair_t_s"] = None
+                joint["encoder_fallback"] = fallback
+            if fallback:
+                encoder = 0.0
         if encoder is None:
             # Refill a complete window after an encoder dropout; never bridge
             # that gap with interpolation or pretend missing feedback is zero.
@@ -581,10 +595,11 @@ def assemble_window(min_start_t_s: float = 0.0, skip: frozenset = frozenset()) -
     the model's 10 ms grid (187 ticks spanning 1.87 s, ending at the joint's
     most recent sample). Samples older than `min_start_t_s` are discarded so
     the first inference can never use pre-`start` history. Offline joints get
-    zero IMU and zero encoder only during explicit dry-run diagnostics, and
-    `skip` joints (--allow-degraded) are always zero-filled.
+    zero IMU and zero encoder only during explicit dry-run diagnostics or with
+    --allow-degraded, where `skip` joints are also zero-filled and a live IMU
+    with a zero-filled angle is kept.
     Live mode otherwise requires all four joints, encoders and complete windows."""
-    lenient = DRY_RUN or bool(skip)
+    lenient = DRY_RUN or ALLOW_DEGRADED
     if not lenient and any(not joint_is_online(nid) or not encoder_is_ready(nid)
                            for nid in NODES):
         return None
@@ -709,7 +724,11 @@ def control_loop(bus: can.Bus):
                     trip_estop(bus, f"joint IMU/encoder missing, stale or faulted: {sorted(stale_now)}")
                     return
 
-            window = assemble_window(min_start_t_s=start_t_s, skip=frozenset(degraded))
+            # Zero-fill degraded joints unless their IMU is still streaming with
+            # a zero-filled angle (live IMU, no motor feedback).
+            with state_lock:
+                skip = frozenset(nid for nid in degraded if not joints[nid]["encoder_fallback"])
+            window = assemble_window(min_start_t_s=start_t_s, skip=skip)
             if window is None and not ALLOW_DEGRADED:
                 # Should not happen after buffers_ready(); treat as fault.
                 trip_estop(bus, "buffer disappeared mid-loop")
@@ -948,7 +967,8 @@ def _log_row() -> list:
             if len(samples) > 0:
                 t_s, accel, gyro, enc = samples[-1]
                 latest_imu = (accel, gyro)
-                latest_enc = enc
+                # A zero-filled angle is not a measurement; log it as missing.
+                latest_enc = None if j["encoder_fallback"] else enc
                 span_s = (samples[-1][0] - samples[0][0]
                           if len(samples) > 1 else 0.0)
             else:
