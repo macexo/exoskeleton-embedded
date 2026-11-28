@@ -30,7 +30,7 @@ host the thigh IMUs; the knee joints host the shank IMUs. If the wiring is
 different, only JOINT_TO_IMU_SLOT below needs to change.
 
 Model output is treated as Nm directly (no body-mass denormalization), per the
-operator decision for current bring-up. The STM32 still enforces its 5 A
+operator decision for current bring-up. The STM32 still enforces its 15 A
 current clamp.
 
 Setup (run once on the Pi):
@@ -96,8 +96,9 @@ ASSIST_SCALE = 1.0
 
 # Hard safety clamp on the torque actually sent over CAN. Applied AFTER
 # ASSIST_SCALE, so the motor never sees |tau| > TORQUE_CLAMP_NM regardless of
-# what the model predicts or how the scale is set.
-TORQUE_CLAMP_NM = 7.0
+# what the model predicts or how the scale is set. Matches the STM32 current
+# clamp at the nominal conversion: 15 A * 1.431 Nm/A = 21.465 Nm.
+TORQUE_CLAMP_NM = round(can_v3.NOMINAL_KT_NM_PER_A * can_v3.FIRMWARE_CURRENT_LIMIT_A, 3)
 
 # When True, the loop runs inference and updates stats/logs as normal but
 # does NOT transmit any TORQUE_CMD frames. Useful for bench validation

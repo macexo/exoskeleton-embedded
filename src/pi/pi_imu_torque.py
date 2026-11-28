@@ -60,11 +60,12 @@ JOINTS = {1: "left hip", 2: "right hip", 3: "left knee", 4: "right knee"}
 # each board's firmware JOINT_MOTOR_ID selects its motor. Defaults: 1:104 ... 4:107.
 DEFAULT_MOTOR_MAP = dict(can_v3.DEFAULT_MOTOR_MAP)
 
-# Nominal torque/current conversion and bench request ceiling; not calibration.
-# The STM32 performs the conversion and applies its own current clamp.
+# Nominal torque/current conversion and request ceiling; not calibration.
+# The STM32 performs the conversion and applies its own current clamp; the
+# ceiling matches that clamp (15 A -> 21.465 Nm).
 KT_NM_PER_A = can_v3.NOMINAL_KT_NM_PER_A  # 1.431 = 0.159 Nm/A * 9 reduction.
-BENCH_CURRENT_LIMIT_A = 5.0
-TORQUE_LIMIT_NM = 7.155  # KT_NM_PER_A * BENCH_CURRENT_LIMIT_A.
+BENCH_CURRENT_LIMIT_A = can_v3.FIRMWARE_CURRENT_LIMIT_A
+TORQUE_LIMIT_NM = round(KT_NM_PER_A * BENCH_CURRENT_LIMIT_A, 3)
 
 # Timing in seconds: expected firmware expiry, Pi refresh, stale age and CSV status.
 FIRMWARE_TIMEOUT_S = 0.200
@@ -918,7 +919,7 @@ def main(argv=None):
             print(f"Feedback source: {args.feedback_source}; attribution {args.motor_map}; CSV {out}")
             print("Labels follow firmware JOINT_MOTOR_ID defaults; boards built with 0 are IMU-only.")
             print("Motor attribution REQUIRES PHYSICAL VERIFICATION; sent requests do not prove enablement.")
-            print(f"Nominal conversion {KT_NM_PER_A} Nm/A; bench limit +/-5 A = +/-7.155 Nm")
+            print(f"Nominal conversion {KT_NM_PER_A} Nm/A; firmware limit +/-{BENCH_CURRENT_LIMIT_A:g} A = +/-{TORQUE_LIMIT_NM:.3f} Nm")
             print(HELP)
 
             return run_console(console)

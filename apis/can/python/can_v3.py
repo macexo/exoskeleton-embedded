@@ -27,10 +27,13 @@ MOTOR_STALE_S = 0.5
 DEFAULT_MOTOR_MAP = {1: 104, 2: 105, 3: 106, 4: 107}
 MOTOR_STATUS_IDS = {0x100 | (node << 4): node for node in range(1, 5)}
 # Joint-controller CURRENT_SETPOINT (type 0x6, PR #13): the STM32's requested
-# current after torque conversion and its +/-5 A clamp, sent at 100 Hz.
+# current after torque conversion and its current clamp, sent at 100 Hz.
 CURRENT_SETPOINT_IDS = {(0x6 << 7) | (node << 4): node for node in range(1, 5)}
 # Nominal AK70-9 KV60 conversion (0.159 Nm/A * 9 reduction); not calibration.
 NOMINAL_KT_NM_PER_A = 1.431
+# Mirrors the joint-controller's CURRENT_LIMIT_A (main.c): the STM32 clamps each
+# requested current to +/- this. Pi torque limits derive from it; keep in step.
+FIRMWARE_CURRENT_LIMIT_A = 15.0
 FEEDBACK_SOURCES = ("forwarded", "direct")
 IMU_IDS = {((kind << 7) | (node << 4)): (node, kind)
            for node in range(1, 5) for kind in (3, 4)}

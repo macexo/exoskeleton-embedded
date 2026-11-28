@@ -44,7 +44,8 @@ python3 src/pi/pi_imu_torque.py can1 --motor-map 4:107      # label only the mot
 
 Active requests refresh every 50 ms while the prompt waits for input. Firmware
 expires them after 200 ms without a valid Pi command. Requested torque is limited
-to ±7.155 Nm (nominal 1.431 Nm/A, firmware clamp ±5 A); begin far below that limit.
+to ±21.465 Nm (nominal 1.431 Nm/A × firmware clamp ±15 A,
+`can_v3.FIRMWARE_CURRENT_LIMIT_A`); begin far below that limit.
 A sent request does not confirm motor execution. Quit, EOF and Ctrl+C clear
 requests and attempt zero on all joints; unlike last year's prompt they do not
 broadcast ESTOP, so use `estop` when the boards must latch.
@@ -60,7 +61,7 @@ Three current columns record different quantities and are never merged:
 | Column | Row | Meaning |
 | --- | --- | --- |
 | `requested_current_calc_a` | `command`, `refresh`, `stop`, `send_failed` | Calculated on the Pi: `requested_torque_nm` / `calc_kt_nm_per_a` (nominal 1.431 Nm/A) |
-| `current_setpoint_a` | `current_setpoint` | STM32 requested current after conversion and its ±5 A clamp |
+| `current_setpoint_a` | `current_setpoint` | STM32 requested current after conversion and its ±15 A clamp |
 | `phase_current_a` | `feedback` | Phase current reported by the driver |
 
 A `current_setpoint` row keeps the raw ID, payload, joint and receive time. A
