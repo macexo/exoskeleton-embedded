@@ -14,6 +14,8 @@ python3 src/pi/pi_can_buffer.py can1
 python3 src/pi/pi_imu_torque.py can1
 # Existing automatic controller, when its model/server and hardware are ready:
 python3 src/pi/pi_inference_loop.py can1 0.2 --dry-run
+# Bench data collection with joints missing or unreliable (see below):
+python3 src/pi/pi_inference_loop.py can1 0.2 --allow-degraded
 ```
 
 Only run one torque-producing Pi script at a time.
@@ -81,12 +83,28 @@ every 200 ms. Existing columns keep their order and meaning; these follow
 | `<joint>_raw_pred_current_calc_a` | Raw model prediction (`*_raw`) / 1.431; blank when inference failed |
 | `<joint>_current_setpoint_a` | Latest STM32 setpoint, named as in the joint-controller README |
 | `<joint>_current_setpoint_age_s` | Age of that setpoint; it grows when the 100 Hz frame stops |
+| `degraded_joints` | With `--allow-degraded`: `joint: reason` for each zero-filled joint that cycle; blank otherwise |
 
 Raw predictions are logged even when hips are gated or dry-run is on; `*_nm`
 remains the processed request and `dry_run` shows whether it was transmitted.
 Missing values stay blank rather than zero, and setpoints never mark motor
 feedback or IMUs fresh. Compare `<joint>_current_setpoint_a` with
 `<joint>_motor_phase_current_a`; neither is DC supply current.
+
+### Degraded bench runs
+
+By default a missing or stale IMU or encoder broadcasts ESTOP and stops the
+loop, which is the behaviour for real tests. `--allow-degraded` is for bench
+data collection while parts are not working:
+- The loop starts once any joint has a full window and keeps running.
+- Missing or stale joints have their model input zero-filled, as in dry-run,
+  and receive zero torque. The other joints keep model output.
+- Each row's `degraded_joints` says which joints and why, so these rows can be
+  filtered out later.
+- A recovered joint resumes after a fresh 1.87 s window, and its smoothing
+  restarts. If no joint has a window, inference pauses and all torque is zero.
+- A received ESTOP, repeated inference failures and CAN send failures still
+  stop the loop.
 
 ## Current CAN contract
 
