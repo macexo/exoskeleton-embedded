@@ -92,7 +92,7 @@ MAX_CONSECUTIVE_FAILS = 10   # auto-ESTOP after this many bad cycles in a row
 
 # Fraction of model output applied as torque, in [0.0, 1.0]. Overridden by the
 # 2nd CLI argument. 1.0 = full assistance, 0.2 = 20%, 0.0 = no torque.
-ASSIST_SCALE = 1.0
+ASSIST_SCALE = 0.2
 
 # Hard safety clamp on the torque actually sent over CAN. Applied AFTER
 # ASSIST_SCALE, so the motor never sees |tau| > TORQUE_CLAMP_NM regardless of
