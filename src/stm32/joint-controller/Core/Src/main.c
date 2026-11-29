@@ -69,7 +69,7 @@
 #if JOINT_MOTOR_ID < 0 || JOINT_MOTOR_ID > 255
 #error "JOINT_MOTOR_ID must fit in one CAN address byte"
 #endif
-#define CURRENT_LIMIT_A       5.0f
+#define CURRENT_LIMIT_A       15.0f
 #define TORQUE_PER_AMP        (0.159f * 9.0f)
 #define CURRENT_REFRESH_MS    50U
 #define MOTOR_TELEMETRY_MS    10U
