@@ -284,6 +284,9 @@ loop_stats = {
     "degraded_joints": None,  # --allow-degraded: "joint: reason; ..." this cycle
 }
 
+# Shutdown waits out the listener's bus.recv(timeout=1.0) before closing the bus.
+LISTENER_JOIN_S = 1.5
+
 
 # ─────────────────────────── CAN listener ───────────────────────────
 
@@ -375,13 +378,24 @@ def _process_msg(msg: can.Message):
         stale_state[node] = False
 
 
+listener_stop_evt = threading.Event()  # set by close_can() before bus.shutdown()
+
+
 def can_listener(bus: can.Bus):
-    while True:
+    while not listener_stop_evt.is_set():
         try:
             msg = bus.recv(timeout=1.0)
-        except can.CanError as e:
+        except (can.CanError, OSError, ValueError) as e:
+            # A closed socketcan bus raises ValueError (select) or EBADF (recvmsg).
+            if listener_stop_evt.is_set():
+                return
+
+            if not isinstance(e, can.CanError):
+                raise
+
             print(f"\n[CAN] bus recv error: {e} (retry in 0.5 s)")
             sleep(0.5)
+
             continue
         if msg is None:
             continue
@@ -389,6 +403,15 @@ def can_listener(bus: can.Bus):
             process_msg(msg)
         except Exception as e:
             print(f"\n[CAN] error processing frame 0x{msg.arbitration_id:X}: {e}")
+
+
+def close_can(bus: can.Bus, listener: threading.Thread):
+    """Stop the listener before closing the bus, so it never reads a closed socket."""
+
+    listener_stop_evt.set()
+    listener.join(timeout=LISTENER_JOIN_S)
+    bus.shutdown()
+    print("CAN bus closed")
 
 
 def stale_watchdog():
@@ -1595,7 +1618,8 @@ def main():
         print(f"  hint: sudo ip link set {channel} up type can bitrate 1000000")
         sys.exit(1)
 
-    threading.Thread(target=can_listener, args=(bus,), daemon=True).start()
+    listener = threading.Thread(target=can_listener, args=(bus,), daemon=True)
+    listener.start()
     threading.Thread(target=stale_watchdog, daemon=True).start()
 
     session_ts = datetime.datetime.now(datetime.timezone.utc).strftime(
@@ -1628,8 +1652,7 @@ def main():
             pass
         if loop_thread is not None and loop_thread.is_alive():
             loop_thread.join(timeout=1.0)
-        bus.shutdown()
-        print("CAN bus closed")
+        close_can(bus, listener)
 
 
 if __name__ == "__main__":
