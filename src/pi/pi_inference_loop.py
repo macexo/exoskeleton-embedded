@@ -1,7 +1,10 @@
 """
 pi_inference_loop.py
 
-Closed-loop ML torque controller for the McMaster Exoskeleton Pi.
+Closed-loop ML torque controller for the McMaster Exoskeleton Pi, with V3 input.
+
+V3 IMUs are raw sequence-paired SPI streams at 417 Hz. Encoder positions come
+from independent forwarded motor status, never from the gyro payload.
 
 Reuses the IMU/motor buffering and CAN listener pattern from pi_imu_torque.py,
 but replaces the human prompt with an automated control loop:
@@ -27,7 +30,7 @@ host the thigh IMUs; the knee joints host the shank IMUs. If the wiring is
 different, only JOINT_TO_IMU_SLOT below needs to change.
 
 Model output is treated as Nm directly (no body-mass denormalization), per the
-operator decision for current bring-up. The STM32 still enforces its 5 A
+operator decision for current bring-up. The STM32 still enforces its 15 A
 current clamp.
 
 Setup (run once on the Pi):
@@ -40,12 +43,15 @@ Usage:
     # can_interface defaults to can1
     # assist_scale is a fraction in [0.0, 1.0] applied to every torque output
     # (e.g. 0.2 = 20% assistance). Defaults to 1.0 (full model output).
+    python3 pi_inference_loop.py can1 0.2 --allow-degraded
+    # Bench data collection: missing/stale joints are zero-filled and get zero
+    # torque instead of stopping the loop with ESTOP.
 """
 
+import argparse
 import csv
 import datetime
 import math
-import struct
 import sys
 import threading
 import time
@@ -60,14 +66,14 @@ import msgpack
 
 try:
     import can_common
-    import can_imu
+    import can_v3
     import can_motor
     import can_system
 except ImportError:
     REPO_ROOT = Path(__file__).resolve().parents[2]
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
-    from apis.can.python import can_common, can_imu, can_motor, can_system
+    from apis.can.python import can_common, can_v3, can_motor, can_system
 
 # ── Inference server ──
 SERVER_BASE   = "http://127.0.0.1:8000"
@@ -86,17 +92,25 @@ MAX_CONSECUTIVE_FAILS = 10   # auto-ESTOP after this many bad cycles in a row
 
 # Fraction of model output applied as torque, in [0.0, 1.0]. Overridden by the
 # 2nd CLI argument. 1.0 = full assistance, 0.2 = 20%, 0.0 = no torque.
-ASSIST_SCALE = 1.0
+ASSIST_SCALE = 0.2
 
 # Hard safety clamp on the torque actually sent over CAN. Applied AFTER
 # ASSIST_SCALE, so the motor never sees |tau| > TORQUE_CLAMP_NM regardless of
-# what the model predicts or how the scale is set.
-TORQUE_CLAMP_NM = 7.0
+# what the model predicts or how the scale is set. Matches the STM32 current
+# clamp at the nominal conversion: 15 A * 1.431 Nm/A = 21.465 Nm.
+TORQUE_CLAMP_NM = round(can_v3.NOMINAL_KT_NM_PER_A * can_v3.FIRMWARE_CURRENT_LIMIT_A, 3)
 
 # When True, the loop runs inference and updates stats/logs as normal but
 # does NOT transmit any TORQUE_CMD frames. Useful for bench validation
 # without actuating the motors. Toggle at runtime with the `dryrun` REPL cmd.
 DRY_RUN = False
+
+# Bench data collection (--allow-degraded): keep running when joints are
+# missing or stale instead of broadcasting ESTOP. Missing IMU windows are
+# zero-filled as in dry-run; a live IMU without motor feedback keeps its real
+# data with a zero-filled angle. Degraded joints get zero torque, other joints
+# keep model output, and degraded_joints is logged. Off by default for real tests.
+ALLOW_DEGRADED = False
 
 # EMA smoothing of the final torque (post scale, post clamp). Set to None to
 # disable. y_t = alpha*x_t + (1-alpha)*y_{t-1}; lower alpha = smoother/laggier.
@@ -118,7 +132,7 @@ LOG_DIR = Path(__file__).resolve().parent / "logs"
 # ── IMU resampling onto the model's 10 ms grid ──
 # The model expects 187 samples spaced exactly 10 ms apart (1.87 s window).
 # The STM32 streams paired accel+gyro frames at some rate that does not match
-# this grid (currently around 200-500 Hz depending on firmware/load). Rather
+# this grid (V3 nominal rate: 417 Hz). Rather
 # than relying on index-based downsampling, we buffer raw timestamped samples
 # and linearly interpolate onto the target grid every time we assemble a
 # window. This is robust to changes in the input rate and to host jitter.
@@ -192,24 +206,20 @@ JOINT_TO_ENCODER_SLOT = {
 
 DEG_TO_RAD = math.pi / 180.0
 
-# When a joint's gyro frame doesn't carry motor position (legacy DLC-6
-# firmware) and no MOTOR_STATUS has arrived either, fall back to 0.0 rad for
-# the encoder. Lets the buffer fill on legacy-firmware nodes for bring-up.
-# WARNING: model predictions for joints in this state are not meaningful.
-ALLOW_ENCODER_FALLBACK_ZERO = True
+# V3 gyro frames contain sequence + raw XYZ, never motor position. Live
+# operation requires fresh selected motor feedback for every joint. Synthetic
+# encoders are permitted only for explicit dry-run diagnostics.
+ALLOW_ENCODER_FALLBACK_ZERO = False
+imu_receiver = can_v3.ImuReceiver()
+motor_map = dict(can_v3.DEFAULT_MOTOR_MAP)
+feedback_source = "forwarded"
 
-# Set of CAN node IDs whose encoder column is forced to 0.0 rad regardless of
-# what the gyro frame or MOTOR_STATUS says. Useful for isolating IMU-only
-# behavior or reproducing inference with a known-zero encoder on specific
-# joints. Empty set = no joints forced. Overrides MIRROR_KNEE_TO_HIP for the
-# joints it contains.
+# Explicit dry-run diagnostic: force selected encoder columns to zero.
+# Live mode ignores these overrides and always requires actual feedback.
 FORCE_ZERO_ENCODERS: set[int] = set()
 
-# Mirror the knee encoders onto their respective hips: left_knee uses
-# left_hip's latest encoder value; right_knee uses right_hip's. Useful when
-# only the hip nodes carry motor position over CAN. For any joint in
-# FORCE_ZERO_ENCODERS, the zero override takes precedence. If a hip has no
-# encoder reading yet, the knee falls back to 0.0 rad so the buffer can fill.
+# Dry-run diagnostic: mirror fresh hip feedback onto knee columns.
+# A missing hip stays missing unless an explicit zero override is enabled.
 MIRROR_KNEE_TO_HIP = False
 
 # Pairing used by MIRROR_KNEE_TO_HIP: knee node -> hip node to copy from.
@@ -222,16 +232,13 @@ KNEE_TO_HIP_MIRROR = {
 def make_joint_state():
     return {
         # Raw timestamped samples: deque of (t_s, accel, gyro_rad, enc_rad).
-        # t_s is the CAN frame timestamp (host-side) of the gyro frame that
-        # completed the pair. assemble_window() linearly interpolates onto a
+        # t_s is the later host receive timestamp of the two V3 halves.
+        # assemble_window() linearly interpolates onto a
         # fixed 10 ms grid from this buffer.
         "samples":         deque(maxlen=RAW_BUFFER_LEN),
-        "spi_sequence":    None,   # pending SPI accel sequence, per joint
-        "temp_accel":      None,
-        "temp_gyro":       None,
-        "temp_motor_pos":  None,   # deg, parsed from the gyro frame
         "motor":           None,
-        "current_setpoint_a": None,
+        "current_setpoint": None,  # (A, monotonic s) of the latest STM32 setpoint
+        "encoder_fallback": False,  # --allow-degraded: samples hold a zero-filled angle
         # Diagnostics: track recent inter-arrival times so we can verify the
         # actual incoming rate at runtime. ~1 s of history is plenty.
         "intervals_ms":    deque(maxlen=256),
@@ -246,16 +253,17 @@ state_lock  = threading.Lock()
 STALE_THRESHOLD_S   = 1.0
 WATCHDOG_INTERVAL_S = 0.5
 last_seen           = {nid: None for nid in NODES}
+last_imu_timestamp  = {nid: None for nid in NODES}
 stale_state         = {nid: False for nid in NODES}
 status_lock         = threading.Lock()
-
-# Per-joint flag: have we logged the "encoder fallback to zero" warning yet.
-# Used to log once per joint instead of on every kept tick.
-encoder_fallback_logged = {nid: False for nid in NODES}
 
 # ── Loop state ──
 loop_thread:    threading.Thread | None = None
 loop_stop_evt   = threading.Event()
+estop_latched   = threading.Event()
+# Serialize reset cache invalidation with the single CAN listener.
+input_lock = threading.Lock()
+input_after_s = 0.0
 loop_state_lock = threading.Lock()
 loop_stats = {
     "cycles":          0,
@@ -273,145 +281,98 @@ loop_stats = {
     "hip_r_gated":     False,
     "hip_l_cooldown_s": None, # seconds remaining before this hip can un-gate
     "hip_r_cooldown_s": None,
+    "degraded_joints": None,  # --allow-degraded: "joint: reason; ..." this cycle
 }
 
 
 # ─────────────────────────── CAN listener ───────────────────────────
 
+def _encoder_for_pair(node, now):
+    """Resolve a fresh encoder; caller holds state_lock. No live zero fallback."""
+    if DRY_RUN and node in FORCE_ZERO_ENCODERS:
+        return 0.0
+    source = KNEE_TO_HIP_MIRROR.get(node, node) if DRY_RUN and MIRROR_KNEE_TO_HIP else node
+    motor = joints[source]["motor"]
+    if can_v3.fresh_motor(motor, now) and motor["error"] == 0:
+        return motor["position"] * DEG_TO_RAD
+    if DRY_RUN and ALLOW_ENCODER_FALLBACK_ZERO:
+        return 0.0
+    return None
+
+
 def process_msg(msg: can.Message):
-    if msg.is_extended_id or msg.is_remote_frame or msg.is_error_frame:
-        return
-    msg_type, src_node, dest = can_common.parse_can_id(msg.arbitration_id)
-
-    # Ignore our own loopback frames: SocketCAN echoes sends back on the same
-    # socket. We don't want to re-process our own torque/ESTOP/heartbeat as if
-    # an STM32 had sent it.
-    if src_node == can_common.NODE_PI:
-        return
-
-    if msg_type == can_common.MSG_ESTOP:
-        try:
-            reason = can_system.parse_estop(msg)
-        except struct.error:
-            reason = -1
-        print(f"\n[ESTOP] from node {src_node} (reason {reason})")
-        return
-
-    if dest != can_common.NODE_PI or src_node not in joints:
-        return
-
-    joint = joints[src_node]
-
-    try:
-        if msg_type == can_common.MSG_IMU_ACCEL:
-            joint["temp_accel"] = None
-            joint["spi_sequence"] = None
-            if len(msg.data) == 8:
-                sequence, *axes = struct.unpack("<Hhhh", msg.data)
-                joint["spi_sequence"] = sequence
-                joint["temp_accel"] = tuple(raw * 0.000488 * 9.80665 for raw in axes)
-            elif len(msg.data) == 6:
-                joint["temp_accel"] = can_imu.parse_imu_accel(msg)
+    with input_lock:
+        if can_v3.receive_timestamp(msg) <= input_after_s:
             return
-        elif msg_type == can_common.MSG_IMU_GYRO:
-            if joint["temp_accel"] is None:
-                return
-            if joint["spi_sequence"] is not None:
-                if len(msg.data) != 8:
-                    return
-                sequence, *axes = struct.unpack("<Hhhh", msg.data)
-                if sequence != joint["spi_sequence"]:
-                    return
-                joint["temp_gyro"] = tuple(math.radians(raw * 0.070) for raw in axes)
-                joint["temp_motor_pos"] = None  # supplied by MOTOR_STATUS
-            else:
-                if len(msg.data) not in (6, 8):
-                    return
-                gx, gy, gz, motor_pos = can_imu.parse_imu_gyro_pos(msg)
-                joint["temp_gyro"] = tuple(math.radians(axis) for axis in (gx, gy, gz))
-                joint["temp_motor_pos"] = motor_pos
-        elif msg_type == can_common.MSG_CURRENT_SETPOINT:
-            current = can_motor.parse_current_setpoint(msg)
-            with state_lock:
-                joint["current_setpoint_a"] = current
-            return
-        elif msg_type == can_common.MSG_MOTOR_STATUS:
-            position, speed, current, temperature, error = can_motor.parse_motor_status(msg)
-            with state_lock:
-                joint["motor"] = {
-                    "received_at": time.monotonic(),
-                    "position":    position,         # degrees
-                    "speed":       speed,
-                    "current":     current,
-                    "temperature": temperature,
-                    "error":       error,
-                }
-            return
+        _process_msg(msg)
+
+
+def _process_msg(msg: can.Message):
+    """Use V3 sequence pairing and motor feedback, converting to model SI units."""
+    feedback = can_v3.decode_motor_feedback(msg, motor_map, feedback_source)
+    if feedback is not None:
+        node, motor = feedback
+        with state_lock:
+            joints[node]["motor"] = motor
+        return
+    setpoint = can_v3.decode_current_setpoint(msg)
+    if setpoint is not None:
+        # Requested current only: never motor feedback or IMU liveness.
+        node, current_ma = setpoint
+        with state_lock:
+            joints[node]["current_setpoint"] = (current_ma / 1000.0, time.monotonic())
+        return
+    if (not msg.is_extended_id and msg.arbitration_id == 0 and msg.dlc == 1
+            and len(msg.data) == 1 and not msg.is_remote_frame
+            and not msg.is_error_frame and not msg.is_fd):
+        # A software ESTOP from another Pi must stop this sender too.
+        estop_latched.set()
+        loop_stop_evt.set()
+        print(f"\n[ESTOP] reason {msg.data[0]}; control loop stopped")
+        return
+    pair = imu_receiver.process(msg)
+    if pair is None:
+        return
+    node = pair.node
+    now = time.monotonic()
+    with state_lock:
+        joint = joints[node]
+        if pair.discontinuity:
+            joint["samples"].clear()
+            joint["intervals_ms"].clear()
+            joint["last_pair_t_s"] = None
+        encoder = _encoder_for_pair(node, now)
+        if ALLOW_DEGRADED:
+            # Keep a live IMU without motor feedback: zero-fill its angle while the
+            # joint stays degraded (zero torque). Switching between real and
+            # zero-filled angles starts a fresh window rather than a mixed one.
+            fallback = encoder is None
+            if fallback != joint["encoder_fallback"]:
+                joint["samples"].clear()
+                joint["intervals_ms"].clear()
+                joint["last_pair_t_s"] = None
+                joint["encoder_fallback"] = fallback
+            if fallback:
+                encoder = 0.0
+        if encoder is None:
+            # Refill a complete window after an encoder dropout; never bridge
+            # that gap with interpolation or pretend missing feedback is zero.
+            joint["samples"].clear()
+            joint["intervals_ms"].clear()
+            joint["last_pair_t_s"] = None
         else:
-            return
-    except struct.error as e:
-        print(f"\n[CAN] cannot unpack frame 0x{msg.arbitration_id:03X}: {e}")
-        return
-
-    # Pair accel + gyro and push a single timestamped sample into the raw
-    # buffer. No downsampling here -- assemble_window() resamples onto the
-    # model's 10 ms grid at inference time.
-    # Encoder source priority:
-    #   1. motor position embedded in the gyro frame (DLC-8 firmware)
-    #   2. latest MOTOR_STATUS snapshot (older path)
-    #   3. 0.0 rad fallback if ALLOW_ENCODER_FALLBACK_ZERO is set
-    if joint["temp_accel"] is not None and joint["temp_gyro"] is not None:
-        # Resolve encoder for this pair.
-        if src_node in FORCE_ZERO_ENCODERS:
-            enc_rad: float | None = 0.0
-        elif MIRROR_KNEE_TO_HIP and src_node in KNEE_TO_HIP_MIRROR:
-            hip_nid = KNEE_TO_HIP_MIRROR[src_node]
-            hip_samples = joints[hip_nid]["samples"]
-            # Use the hip's most recent encoder sample; fall back to 0.0
-            # if the hip hasn't produced any data yet so the knee buffer
-            # can still fill.
-            enc_rad = hip_samples[-1][3] if len(hip_samples) > 0 else 0.0
-        else:
-            pos_deg = joint["temp_motor_pos"]
-            if pos_deg is None and joint["motor"] is not None:
-                # SPI uses the up-to-100 Hz motor-status stream for encoder input.
-                # Drop the sample if four reporting intervals have elapsed.
-                if (joint["spi_sequence"] is not None and
-                        time.monotonic() - joint["motor"]["received_at"] >= 0.2):
-                    joint["temp_accel"] = None
-                    joint["temp_gyro"] = None
-                    return
-                pos_deg = joint["motor"]["position"]
-            if pos_deg is None and joint["spi_sequence"] is None and ALLOW_ENCODER_FALLBACK_ZERO:
-                pos_deg = 0.0
-                if not encoder_fallback_logged[src_node]:
-                    print(f"\n[ENCODER] {NODES[src_node]} has no motor "
-                          "position (legacy gyro frame, no MOTOR_STATUS) "
-                          "-- defaulting encoder to 0.0 rad")
-                    encoder_fallback_logged[src_node] = True
-            enc_rad = pos_deg * DEG_TO_RAD if pos_deg is not None else None
-
-        if enc_rad is not None:
-            # Timestamp: prefer the gyro frame's CAN timestamp (host-side
-            # seconds-since-epoch, set by SocketCAN when the frame arrived).
-            # Fall back to time.time() so we stay in the same clock domain
-            # if msg.timestamp is ever unset or zero -- mixing in monotonic()
-            # here would put samples on a different scale than start_t_s.
-            t_s = float(msg.timestamp) if msg.timestamp else time.time()
-            with state_lock:
-                joint["samples"].append(
-                    (t_s, joint["temp_accel"], joint["temp_gyro"], enc_rad)
-                )
-                if joint["last_pair_t_s"] is not None:
-                    dt_ms = (t_s - joint["last_pair_t_s"]) * 1000.0
-                    joint["intervals_ms"].append(dt_ms)
-                joint["last_pair_t_s"] = t_s
-            # Status-only traffic cannot keep a stalled IMU online.
-            with status_lock:
-                last_seen[src_node] = time.monotonic()
-        joint["temp_accel"] = None
-        joint["temp_gyro"] = None
-        joint["temp_motor_pos"] = None
+            joint["samples"].append(
+                (pair.timestamp, pair.accel_mps2, pair.gyro_rads, encoder))
+            if joint["last_pair_t_s"] is not None:
+                joint["intervals_ms"].append(
+                    (pair.timestamp - joint["last_pair_t_s"]) * 1000.0)
+            joint["last_pair_t_s"] = pair.timestamp
+    # Only complete validated IMU pairs count as IMU liveness. Motor traffic,
+    # wrong destinations, malformed frames and lone halves cannot mask loss.
+    with status_lock:
+        last_seen[node] = now
+        last_imu_timestamp[node] = pair.timestamp
+        stale_state[node] = False
 
 
 def can_listener(bus: can.Bus):
@@ -497,41 +458,61 @@ def predict_msgpack(flat_window: list[float]) -> tuple[list[float], float]:
 # ─────────────────────────── Window assembly ───────────────────────────
 
 def joint_is_online(nid: int) -> bool:
-    """A joint is online if we've heard from it AND it isn't currently stale.
-
-    Uses the same watchdog signal as the STALE/ALIVE log lines."""
+    """Check paired-IMU freshness directly, independent of watchdog print cadence."""
     with status_lock:
-        return last_seen[nid] is not None and not stale_state[nid]
+        last = last_seen[nid]
+        stamp = last_imu_timestamp[nid]
+        return (last is not None and stamp is not None
+                and 0 <= time.monotonic() - last < STALE_THRESHOLD_S
+                and 0 <= time.time() - stamp < STALE_THRESHOLD_S)
+
+
+def encoder_is_ready(nid: int) -> bool:
+    with state_lock:
+        return _encoder_for_pair(nid, time.monotonic()) is not None
+
+
+def _joint_unready(nid: int, min_start_t_s: float) -> str | None:
+    """Why a joint cannot supply a full fresh window, or None when it can."""
+
+    if not joint_is_online(nid):
+        return "missing/stale V3 IMU pairs"
+    if not encoder_is_ready(nid):
+        return "missing/stale/faulted motor encoder"
+
+    with state_lock:
+        fresh = [sample for sample in joints[nid]["samples"] if sample[0] >= min_start_t_s]
+
+    if len(fresh) < 2:
+        return "IMU buffer empty"
+
+    span_s = fresh[-1][0] - fresh[0][0]
+
+    if span_s < WINDOW_SPAN_S:
+        return f"IMU span {span_s:.2f}s/{WINDOW_SPAN_S:.2f}s"
+
+    return None
 
 
 def buffers_ready(min_start_t_s: float = 0.0) -> tuple[bool, str]:
-    """At least one online joint must have post-`start` raw samples spanning
-    the full 1.87 s window.
+    """Live control requires four fresh IMUs, four encoders and a full new window.
 
-    `min_start_t_s` is the timestamp at which control_loop began -- samples
-    older than that are ignored, so the first inference always uses fresh
-    motion rather than data buffered while the operator sat at the prompt.
-
-    Offline (absent or stale) joints are tolerated and will be zero-filled at
-    window assembly. This is a degraded bring-up mode -- predictions for
-    offline joints are not meaningful and torque commands to them will reflect
-    that. The startup banner warns when running this way."""
-    online_any = False
-    with state_lock:
-        for nid, joint in joints.items():
-            if not joint_is_online(nid):
-                continue
-            online_any = True
-            fresh = [s for s in joint["samples"] if s[0] >= min_start_t_s]
-            if len(fresh) < 2:
-                return (False, f"{NODES[nid]} IMU buffer empty")
-            span_s = fresh[-1][0] - fresh[0][0]
-            if span_s < WINDOW_SPAN_S:
-                return (False,
-                        f"{NODES[nid]} IMU span "
-                        f"{span_s:.2f}s/{WINDOW_SPAN_S:.2f}s")
-    if not online_any:
-        return False, "no joints online yet"
+    Only explicit dry-run diagnostics may omit joints or use encoder overrides.
+    With --allow-degraded, one joint with a full window is enough to start.
+    """
+    online = [nid for nid in NODES if joint_is_online(nid)]
+    if not online:
+        return False, "no complete V3 IMU pairs received recently"
+    if ALLOW_DEGRADED:
+        reasons = {nid: _joint_unready(nid, min_start_t_s) for nid in online}
+        if any(reason is None for reason in reasons.values()):
+            return True, "ready"
+        return False, f"{NODES[online[0]]} {reasons[online[0]]}"
+    required = online if DRY_RUN else list(NODES)
+    for nid in required:
+        reason = _joint_unready(nid, min_start_t_s)
+        if reason is not None:
+            return False, f"{NODES[nid]} {reason}"
     return True, "ready"
 
 
@@ -608,22 +589,28 @@ def hip_encoder_ranges_deg(min_start_t_s: float = 0.0) -> dict[int, float | None
     return out
 
 
-def assemble_window(min_start_t_s: float = 0.0) -> list[float] | None:
+def assemble_window(min_start_t_s: float = 0.0, skip: frozenset = frozenset()) -> list[float] | None:
     """Build a row-major flat list of WINDOW_LEN * FEATURE_COUNT = 5236 float32s.
 
     Each online joint's raw timestamped samples are linearly interpolated onto
     the model's 10 ms grid (187 ticks spanning 1.87 s, ending at the joint's
     most recent sample). Samples older than `min_start_t_s` are discarded so
     the first inference can never use pre-`start` history. Offline joints get
-    zero IMU and zero encoder. Returns None if every joint is offline or no
-    online joint has enough span."""
+    zero IMU and zero encoder only during explicit dry-run diagnostics or with
+    --allow-degraded, where `skip` joints are also zero-filled and a live IMU
+    with a zero-filled angle is kept.
+    Live mode otherwise requires all four joints, encoders and complete windows."""
+    lenient = DRY_RUN or ALLOW_DEGRADED
+    if not lenient and any(not joint_is_online(nid) or not encoder_is_ready(nid)
+                           for nid in NODES):
+        return None
     flat = [0.0] * (WINDOW_SIZE * FEATURE_COUNT)
     any_filled = False
 
     with state_lock:
         snapshots: dict[int, list[tuple] | None] = {}
         for nid in NODES:
-            if not joint_is_online(nid):
+            if nid in skip or not joint_is_online(nid):
                 snapshots[nid] = None
                 continue
             snapshots[nid] = [s for s in joints[nid]["samples"]
@@ -634,7 +621,9 @@ def assemble_window(min_start_t_s: float = 0.0) -> list[float] | None:
             continue
         grid = _resample_to_grid(raw)
         if grid is None:
-            continue   # span not yet covered -- zero-fill this joint
+            if not lenient:
+                return None
+            continue   # Explicit dry-run or --allow-degraded only.
         any_filled = True
         imu_slot = JOINT_TO_IMU_SLOT[nid]
         enc_slot = JOINT_TO_ENCODER_SLOT[nid]
@@ -660,6 +649,9 @@ def control_loop(bus: can.Bus):
     ema_state: list[float] | None = None    # None until first prediction lands
     consecutive_fails = 0
     cycle_counter = 0
+    # --allow-degraded: joints zero-filled and zero-torqued this/last cycle.
+    degraded: dict[int, str] = {}
+    was_degraded: set[int] = set()
     # Per-hip monotonic timestamp of when the gate was last engaged. None when
     # the hip is currently un-gated. Used to enforce HIP_GATE_COOLDOWN_S.
     hip_gated_since: dict[int, float | None] = {
@@ -693,17 +685,16 @@ def control_loop(bus: can.Bus):
     if loop_stop_evt.is_set():
         return
 
-    # Lock in which joints are "expected" at start time. A joint that was
-    # online here and later goes stale is a fault (ESTOP). A joint that was
-    # offline here stays in degraded zero-fill mode and is NOT a fault.
+    # Live startup requires all four joints. A partial topology is allowed
+    # only in dry-run, which emits no torque requests, or with --allow-degraded,
+    # which sends zero torque to the missing joints.
     expected_joints = {nid for nid in NODES if joint_is_online(nid)}
     offline = sorted(NODES[nid] for nid in NODES if nid not in expected_joints)
     if offline:
         print(f"[loop] WARNING: degraded mode -- offline joints (zero-filled): "
               f"{', '.join(offline)}")
-        print("[loop] WARNING: torque outputs for offline joints are not "
-              "meaningful and will still be sent. Disconnect actuators or "
-              "trust STM32 clamps.")
+        print("[loop] --allow-degraded: those joints get zero torque" if ALLOW_DEGRADED
+              else "[loop] dry-run only: no torque requests are transmitted")
     print("[loop] buffers ready; entering control loop at "
           f"{CONTROL_HZ} Hz")
 
@@ -715,63 +706,88 @@ def control_loop(bus: can.Bus):
         while not loop_stop_evt.is_set():
             cycle_start = time.monotonic()
 
-            # Only joints that were online at loop start can trip the
-            # stale-ESTOP. Joints that were already offline stay zero-filled.
-            stale_now = {NODES[nid] for nid in expected_joints
-                         if not joint_is_online(nid)}
-            if stale_now:
-                trip_estop(bus, f"joint(s) went stale: {sorted(stale_now)}")
-                return
+            if ALLOW_DEGRADED:
+                # Bench data collection: zero-fill and zero-torque unavailable
+                # joints instead of stopping; announce changes, log every cycle.
+                was_degraded = set(degraded)
+                degraded = {nid: reason for nid in NODES
+                            if (reason := _joint_unready(nid, start_t_s)) is not None}
+                if set(degraded) != was_degraded:
+                    names = ", ".join(NODES[nid] for nid in degraded)
+                    print(f"\n[loop] degraded: {names} -- zero-filled input, zero torque" if degraded
+                          else "\n[loop] all joints ready; full output resumed")
+            else:
+                # Recheck both IMU pairing and independent motor feedback.
+                required = expected_joints if DRY_RUN else set(NODES)
+                stale_now = {NODES[nid] for nid in required
+                             if not joint_is_online(nid) or not encoder_is_ready(nid)}
+                if stale_now:
+                    trip_estop(bus, f"joint IMU/encoder missing, stale or faulted: {sorted(stale_now)}")
+                    return
 
-            window = assemble_window(min_start_t_s=start_t_s)
-            if window is None:
+            # Zero-fill degraded joints unless their IMU is still streaming with
+            # a zero-filled angle (live IMU, no motor feedback).
+            with state_lock:
+                skip = frozenset(nid for nid in degraded if not joints[nid]["encoder_fallback"])
+            window = assemble_window(min_start_t_s=start_t_s, skip=skip)
+            if window is None and not ALLOW_DEGRADED:
                 # Should not happen after buffers_ready(); treat as fault.
                 trip_estop(bus, "buffer disappeared mid-loop")
                 return
 
             infer_ms: float | None = None
             raw_preds: list[float] | None = None
-            try:
-                preds, infer_ms = predict_msgpack(window)
-                consecutive_fails = 0
-                if any((not math.isfinite(v)) for v in preds):
-                    trip_estop(bus, f"non-finite prediction {preds}")
-                    return
-                if infer_ms > INFERENCE_BUDGET_MS:
-                    with loop_state_lock:
-                        loop_stats["overruns"] += 1
-                scaled_clamped = [
-                    max(-TORQUE_CLAMP_NM, min(TORQUE_CLAMP_NM, v * ASSIST_SCALE))
-                    for v in preds
-                ]
-                # EMA smoothing (post scale, post clamp). Disabled when
-                # EMA_ALPHA is None -- pass values through unchanged.
-                alpha = EMA_ALPHA
-                if alpha is None:
-                    ema_state = None
-                    torques = scaled_clamped
-                else:
-                    if ema_state is None:
-                        ema_state = list(scaled_clamped)
+            if window is None:
+                # --allow-degraded with no usable joint: no inference, zero output.
+                torques = [0.0, 0.0, 0.0, 0.0]
+            else:
+                try:
+                    preds, infer_ms = predict_msgpack(window)
+                    consecutive_fails = 0
+                    if any((not math.isfinite(v)) for v in preds):
+                        trip_estop(bus, f"non-finite prediction {preds}")
+                        return
+                    if infer_ms > INFERENCE_BUDGET_MS:
+                        with loop_state_lock:
+                            loop_stats["overruns"] += 1
+                    scaled_clamped = [
+                        max(-TORQUE_CLAMP_NM, min(TORQUE_CLAMP_NM, v * ASSIST_SCALE))
+                        for v in preds
+                    ]
+                    # EMA smoothing (post scale, post clamp). Disabled when
+                    # EMA_ALPHA is None -- pass values through unchanged.
+                    alpha = EMA_ALPHA
+                    if alpha is None:
+                        ema_state = None
+                        torques = scaled_clamped
                     else:
-                        ema_state = [
-                            alpha * x + (1.0 - alpha) * y
-                            for x, y in zip(scaled_clamped, ema_state)
-                        ]
-                    torques = list(ema_state)
-                last_torques = torques
-                raw_preds = preds
-            except Exception as e:
-                consecutive_fails += 1
-                with loop_state_lock:
-                    loop_stats["infer_fails"] += 1
-                print(f"\n[loop] inference failed ({consecutive_fails}/"
-                      f"{MAX_CONSECUTIVE_FAILS}): {e}")
-                if consecutive_fails >= MAX_CONSECUTIVE_FAILS:
-                    trip_estop(bus, "inference failed repeatedly")
-                    return
-                torques = last_torques   # hold-last
-                raw_preds = None
+                        if ema_state is None:
+                            ema_state = list(scaled_clamped)
+                        else:
+                            ema_state = [
+                                alpha * x + (1.0 - alpha) * y
+                                for x, y in zip(scaled_clamped, ema_state)
+                            ]
+                        # Restart smoothing where input was zero-filled, so a
+                        # recovered joint does not blend degraded predictions.
+                        for i, nid in enumerate(OUTPUT_NODE_ORDER):
+                            if (nid in degraded or nid in was_degraded):
+                                ema_state[i] = scaled_clamped[i]
+                        torques = list(ema_state)
+                    # Hold after EMA, before sign/gating; reapply each exactly once per cycle.
+                    last_torques = torques
+                    raw_preds = preds
+                except Exception as e:
+                    consecutive_fails += 1
+                    with loop_state_lock:
+                        loop_stats["infer_fails"] += 1
+                    print(f"\n[loop] inference failed ({consecutive_fails}/"
+                          f"{MAX_CONSECUTIVE_FAILS}): {e}")
+                    if consecutive_fails >= MAX_CONSECUTIVE_FAILS:
+                        trip_estop(bus, "inference failed repeatedly")
+                        return
+                    torques = last_torques   # hold-last
+                    raw_preds = None
 
             # Apply per-joint sign convention. Flipped values are what the
             # motor actually sees and what we log as `*_nm`.
@@ -804,21 +820,41 @@ def control_loop(bus: can.Bus):
                         hip_gated_since[nid] = now_mono   # first cycle gated
                 else:
                     hip_gated_since[nid] = None           # release timer
-            last_torques = torques
+
+            # --allow-degraded: a joint whose input was zero-filled gets zero torque.
+            for i, nid in enumerate(OUTPUT_NODE_ORDER):
+                if nid in degraded:
+                    torques[i] = 0.0
 
             send_every = _send_every()
             do_send = (cycle_counter % send_every == 0)
             if do_send and not DRY_RUN:
+                if loop_stop_evt.is_set():
+                    return
+                unavailable = {nid for nid in NODES if not joint_is_online(nid) or not encoder_is_ready(nid)}
+                if unavailable:
+                    if not ALLOW_DEGRADED:
+                        trip_estop(bus, "V3 IMU/encoder became unavailable during inference")
+                        return
+                    # Lost since the window was assembled; zero it until next cycle.
+                    for i, nid in enumerate(OUTPUT_NODE_ORDER):
+                        if nid in unavailable:
+                            torques[i] = 0.0
                 for nid, torque in zip(OUTPUT_NODE_ORDER, torques):
+                    if loop_stop_evt.is_set() or estop_latched.is_set():
+                        return
                     try:
                         can_motor.send_torque_cmd(bus, nid, float(torque))
                     except can.CanError as e:
-                        print(f"\n[loop] torque send to {NODES[nid]} failed: {e}")
+                        trip_estop(bus, f"torque send to {NODES[nid]} failed: {e}")
+                        return
             cycle_counter += 1
 
             cycle_ms = (time.monotonic() - cycle_start) * 1000.0
             with loop_state_lock:
                 loop_stats["cycles"] += 1
+                loop_stats["degraded_joints"] = ("; ".join(f"{NODES[nid]}: {reason}" for nid, reason in degraded.items())
+                                                 if ALLOW_DEGRADED else None)
                 loop_stats["last_pred_nm"]  = tuple(torques)
                 loop_stats["last_raw_nm"]   = (tuple(raw_preds)
                                                if raw_preds is not None else None)
@@ -864,7 +900,7 @@ def control_loop(bus: can.Bus):
         with loop_state_lock:
             loop_stats["running"] = False
         print("[loop] stopped"
-              + ("" if DRY_RUN else "; torques zeroed"))
+              + ("" if DRY_RUN else "; zero torque requests attempted"))
 
 
 # Joint order used for all per-joint log columns. Stable so column indices
@@ -904,9 +940,15 @@ _LOG_COLUMNS = (
     + _per_joint_cols(["status", "age_s", "samples", "span_s", "input_hz"])
     + _per_joint_cols(["ax", "ay", "az", "gx", "gy", "gz", "enc_rad"])
     + _per_joint_cols(["motor_pos_deg", "motor_speed_erpm",
-                       "motor_current_a", "motor_temp_c", "motor_error"])
-    + _per_joint_cols(["current_setpoint_a"])
+                       "motor_phase_current_a", "motor_temp_c", "motor_error",
+                       "motor_status", "motor_age_s"])
     + ["last_fault"]
+    # Current comparisons, appended so existing column positions are unchanged.
+    # current_setpoint_a matches the joint-controller README's CSV field name.
+    + ["current_calc_kt_nm_per_a"]
+    + _per_joint_cols(["raw_pred_current_calc_a"])
+    + _per_joint_cols(["current_setpoint_a", "current_setpoint_age_s"])
+    + ["degraded_joints"]
 )
 
 
@@ -926,7 +968,8 @@ def _log_row() -> list:
             if len(samples) > 0:
                 t_s, accel, gyro, enc = samples[-1]
                 latest_imu = (accel, gyro)
-                latest_enc = enc
+                # A zero-filled angle is not a measurement; log it as missing.
+                latest_enc = None if j["encoder_fallback"] else enc
                 span_s = (samples[-1][0] - samples[0][0]
                           if len(samples) > 1 else 0.0)
             else:
@@ -943,7 +986,7 @@ def _log_row() -> list:
                 "imu":      latest_imu,
                 "enc_rad":  latest_enc,
                 "motor":    dict(j["motor"]) if j["motor"] is not None else None,
-                "current_setpoint_a": j["current_setpoint_a"],
+                "current_setpoint": j["current_setpoint"],
             }
 
     now = time.monotonic()
@@ -1005,13 +1048,36 @@ def _log_row() -> list:
     for nid in _LOG_JOINT_ORDER:
         m = per_joint[nid]["motor"]
         if m is not None:
-            row += [m["position"], m["speed"], m["current"],
-                    m["temperature"], m["error"]]
+            row += [m["position"], m["speed"], m["phase_current"],
+                    m["temperature"], m["error"],
+                    "fresh" if can_v3.fresh_motor(m, now) else "stale",
+                    max(0.0, now - m["received_at"],
+                        (time.time() * 1000.0 - m["timestamp"]) / 1000.0)]
         else:
-            row += [None, None, None, None, None]
+            row += [None, None, None, None, None, "missing", None]
 
-    row += [per_joint[nid]["current_setpoint_a"] for nid in _LOG_JOINT_ORDER]
     row.append(stats["last_fault"])
+
+    # Calculated from the raw prediction, requested by the STM32 and reported by
+    # the driver (motor_phase_current_a): separate quantities, never merged.
+    # Missing values stay blank; the last setpoint is kept with its age.
+    row.append(can_v3.NOMINAL_KT_NM_PER_A)
+    raw_by_node = dict(zip(OUTPUT_NODE_ORDER, raw))
+
+    for nid in _LOG_JOINT_ORDER:
+        predicted = raw_by_node[nid]
+        row.append(predicted / can_v3.NOMINAL_KT_NM_PER_A if predicted is not None else None)
+
+    for nid in _LOG_JOINT_ORDER:
+        current = per_joint[nid]["current_setpoint"]
+
+        if current is None:
+            row += [None, None]
+        else:
+            row += [current[0], f"{max(0.0, now - current[1]):.3f}"]
+
+    row.append(stats["degraded_joints"])
+
     return row
 
 
@@ -1039,6 +1105,8 @@ def session_logger(log_path: Path, stop_evt: threading.Event):
 
 
 def trip_estop(bus: can.Bus, reason: str):
+    estop_latched.set()
+    loop_stop_evt.set()
     print(f"\n[FAULT] {reason} -- broadcasting ESTOP")
     with loop_state_lock:
         loop_stats["last_fault"] = reason
@@ -1074,7 +1142,11 @@ def cmd_start(bus: can.Bus):
     if loop_thread is not None and loop_thread.is_alive():
         print("loop already running")
         return
-    loop_stop_evt.clear()
+    with input_lock:
+        if estop_latched.is_set():
+            print("ESTOP is latched locally; send reset, then collect fresh input before restart")
+            return
+        loop_stop_evt.clear()
     with loop_state_lock:
         loop_stats["cycles"] = 0
         loop_stats["infer_fails"] = 0
@@ -1087,6 +1159,7 @@ def cmd_start(bus: can.Bus):
 
 
 def cmd_estop(bus: can.Bus):
+    estop_latched.set()
     loop_stop_evt.set()
     try:
         can_system.send_estop(bus, can_common.NODE_PI)
@@ -1097,33 +1170,52 @@ def cmd_estop(bus: can.Bus):
         loop_thread.join(timeout=1.0)
 
 
-# Broadcast CAN frame that the STM32 firmware interprets as a hardware-equivalent
-# reset (HAL_NVIC_SystemReset). DLC 0, standard 11-bit ID, no data.
+# PR4 retains the last-year reset request, handled by motor-enabled boards.
 GLOBAL_RESET_CAN_ID = 0x67
 
 
+def _clear_telemetry():
+    """Discard pre-reset input; caller holds input_lock to exclude the listener."""
+    global imu_receiver, input_after_s
+    input_after_s = time.time()
+    imu_receiver = can_v3.ImuReceiver()
+    with state_lock:
+        for joint in joints.values():
+            joint.update(make_joint_state())
+    with status_lock:
+        for node in NODES:
+            last_seen[node] = None
+            last_imu_timestamp[node] = None
+            stale_state[node] = False
+    with loop_state_lock:
+        loop_stats["last_pred_nm"] = None
+        loop_stats["last_raw_nm"] = None
+
+
 def cmd_reset(bus: can.Bus):
-    """Broadcast the Global Reset frame so every STM32 node power-cycles."""
-    # Stop the control loop first so we don't keep firing torque commands at
-    # boards that are rebooting.
-    was_running = loop_thread is not None and loop_thread.is_alive()
-    if was_running:
-        loop_stop_evt.set()
-        if loop_thread is not None:
-            loop_thread.join(timeout=1.0)
-    msg = can.Message(
-        arbitration_id=GLOBAL_RESET_CAN_ID,
-        is_extended_id=False,
-        data=[],
-    )
-    try:
-        bus.send(msg)
-        print(f"Global reset broadcast sent (ID 0x{GLOBAL_RESET_CAN_ID:03X})")
-        if was_running:
-            print("  (loop was running; stopped before reset)")
-        print("  nodes will reboot; expect a brief STALE window")
-    except can.CanError as e:
-        print(f"Global reset send failed: {e}")
+    """Cancel the sender before requesting reset; sending is not reset confirmation."""
+    estop_latched.set()
+    loop_stop_evt.set()
+    if loop_thread is not None and loop_thread.is_alive():
+        loop_thread.join(timeout=1.0)
+        if loop_thread.is_alive():
+            print("Reset request withheld: controller has not stopped; ESTOP remains latched")
+            return False
+    # Reuse the previous controller's standard, empty 0x67 frame. Invalidate
+    # both cached data and in-flight old receive timestamps around the send.
+    with input_lock:
+        _clear_telemetry()
+        msg = can.Message(arbitration_id=GLOBAL_RESET_CAN_ID, is_extended_id=False, data=[])
+        try:
+            bus.send(msg)
+        except (OSError, can.CanError) as error:
+            print(f"Global reset send failed: {error}; ESTOP remains latched locally")
+            return False
+        _clear_telemetry()
+        estop_latched.clear()
+    print("Global reset request sent (ID 0x067); board resets are unconfirmed")
+    print("  PR4 handles reset only on motor-enabled nodes; start requires fresh input")
+    return True
 
 
 JOINT_NAME_TO_NODE = {name: nid for nid, name in NODES.items()}
@@ -1141,6 +1233,9 @@ def cmd_zeroenc(parts: list[str]):
     global FORCE_ZERO_ENCODERS
     if len(parts) == 1:
         print(f"FORCE_ZERO_ENCODERS = {_format_forced_joints()}")
+        return
+    if not DRY_RUN:
+        print("zeroenc overrides require dry-run; live V3 control requires actual feedback")
         return
     args = parts[1:]
     if len(args) == 1 and args[0] in ("none", "clear", "off"):
@@ -1165,6 +1260,9 @@ def cmd_zeroenc(parts: list[str]):
 def cmd_mirrorknee(parts: list[str]):
     """Toggle or set MIRROR_KNEE_TO_HIP at runtime."""
     global MIRROR_KNEE_TO_HIP
+    if not DRY_RUN:
+        print("mirrorknee requires dry-run; live V3 control requires each joint's encoder")
+        return
     if len(parts) == 1:
         MIRROR_KNEE_TO_HIP = not MIRROR_KNEE_TO_HIP
     elif len(parts) == 2 and parts[1] in ("on", "off"):
@@ -1274,6 +1372,9 @@ def cmd_outrate(parts: list[str]):
 def cmd_dryrun(parts: list[str]):
     """Toggle or set DRY_RUN at runtime."""
     global DRY_RUN
+    if loop_thread is not None and loop_thread.is_alive():
+        print("stop the loop before changing dry-run mode; then collect a fresh input window")
+        return
     if len(parts) == 1:
         DRY_RUN = not DRY_RUN
     elif len(parts) == 2 and parts[1] in ("on", "off"):
@@ -1287,7 +1388,13 @@ def cmd_dryrun(parts: list[str]):
     if DRY_RUN:
         print("  inference still runs; no TORQUE_CMD frames will be sent")
     else:
-        print("  torques will be sent on the next control cycle")
+        FORCE_ZERO_ENCODERS.clear()
+        with state_lock:
+            for joint in joints.values():
+                joint["samples"].clear()
+                joint["intervals_ms"].clear()
+                joint["last_pair_t_s"] = None
+        print("  live mode selected; start to collect a full fresh input window")
 
 
 def cmd_status():
@@ -1302,6 +1409,8 @@ def cmd_status():
     print(f"  ASSIST_SCALE:          {ASSIST_SCALE:.2f}")
     print(f"  TORQUE_CLAMP_NM:       +/- {TORQUE_CLAMP_NM:.2f}")
     print(f"  DRY_RUN:               {'ON' if DRY_RUN else 'OFF'}")
+    print(f"  ALLOW_DEGRADED:        {'ON' if ALLOW_DEGRADED else 'OFF'}"
+          + (f" ({stats['degraded_joints']})" if stats["degraded_joints"] else ""))
     if EMA_ALPHA is None:
         print(f"  EMA_ALPHA:             OFF")
     else:
@@ -1365,7 +1474,7 @@ def print_help():
     print("  health             probe /health and /predict_msgpack with zeros")
     print("  start              begin closed-loop control (collect -> infer -> torque)")
     print("  estop              broadcast ESTOP and stop the loop")
-    print("  reset              broadcast Global Reset (0x67) to power-cycle all STM32 boards")
+    print("  reset              stop loop, request PR4 reset (0x67), discard input history")
     print("  status             show cycle stats, last prediction, joint liveness")
     print("  zeroenc [<joint>...|all|none]  show/set which joints force encoder=0")
     print("  mirrorknee [on|off] toggle (or set) MIRROR_KNEE_TO_HIP at runtime")
@@ -1428,20 +1537,30 @@ def handle_command(bus: can.Bus, raw: str) -> bool:
 # ─────────────────────────── main ───────────────────────────
 
 def main():
-    global ASSIST_SCALE
-    channel = sys.argv[1] if len(sys.argv) > 1 else "can1"
-    if len(sys.argv) > 2:
-        try:
-            scale = float(sys.argv[2])
-        except ValueError:
-            print(f"[FATAL] assist_scale must be a number, got {sys.argv[2]!r}")
-            sys.exit(1)
-        if not (0.0 <= scale <= 1.0):
-            print(f"[FATAL] assist_scale must be in [0.0, 1.0], got {scale}")
-            sys.exit(1)
-        ASSIST_SCALE = scale
+    global ASSIST_SCALE, motor_map, feedback_source, DRY_RUN, ALLOW_DEGRADED
+    parser = argparse.ArgumentParser(description="V3 SPI IMU torque-controller Pi application")
+    parser.add_argument("channel", nargs="?", default="can1")
+    parser.add_argument("assist_scale", nargs="?", type=float, default=1.0)
+    parser.add_argument("--feedback-source", choices=can_v3.FEEDBACK_SOURCES,
+                        default="forwarded", help="forwarded PR4 status (default) or raw direct0x29")
+    parser.add_argument("--motor-map", type=can_v3.parse_motor_map,
+                        default=dict(can_v3.DEFAULT_MOTOR_MAP))
+    parser.add_argument("--dry-run", action="store_true", help="run diagnostics without torque output")
+    parser.add_argument("--allow-degraded", action="store_true",
+                        help="bench data collection: zero-fill and zero-torque missing/stale joints instead of ESTOP")
+    args = parser.parse_args()
+    if not math.isfinite(args.assist_scale) or not 0.0 <= args.assist_scale <= 1.0:
+        parser.error("assist_scale must be finite and within [0, 1]")
+    channel = args.channel
+    motor_map = args.motor_map
+    feedback_source = args.feedback_source
+    ASSIST_SCALE = args.assist_scale
+    DRY_RUN = args.dry_run
+    ALLOW_DEGRADED = args.allow_degraded
 
-    print("Exoskeleton ML Inference Loop")
+    print("Exoskeleton V3 SPI IMU Inference Loop")
+    print(f"Motor feedback source: {feedback_source}; configured driver map: {motor_map}")
+    print("Driver labels follow firmware JOINT_MOTOR_ID defaults; they do not configure motors")
     print("=" * 50)
     print(f"CAN interface:   {channel}")
     print(f"Inference URL:   {PREDICT_URL}")
@@ -1455,6 +1574,7 @@ def main():
           f"<= {2 * HIP_MOTION_GATE_DEG:.1f} deg; "
           f"cooldown {HIP_GATE_COOLDOWN_S:.1f}s)")
     print(f"Dry run:         {'ON (no torques sent)' if DRY_RUN else 'OFF'}")
+    print(f"Degraded joints: {'CONTINUE (zero-filled, zero torque)' if ALLOW_DEGRADED else 'ESTOP'}")
     print(f"EMA alpha:       {'OFF' if EMA_ALPHA is None else f'{EMA_ALPHA:.2f}'}")
     _send_every_init = max(1, CONTROL_HZ // max(1, int(OUTPUT_HZ)))
     print(f"Output rate:     {OUTPUT_HZ} Hz "

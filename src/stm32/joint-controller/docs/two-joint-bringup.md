@@ -290,7 +290,7 @@ of a stack trace.
   No ramp-up, no soft-start. Keep clear of moving parts.
 - **`Ctrl+C` and `quit` both broadcast ESTOP** before closing the bus.
   This latches every joint to zero current until you power-cycle each STM32.
-- **The current limit (`CURRENT_LIMIT = 5.0 A` in `main.c`) is a software
+- **The current limit (`CURRENT_LIMIT_A = 15.0f` in `main.c`) is a software
   clamp**, not a hardware fuse. Don't rely on it as your only over-current
   protection during a real test.
 - **A `[STALE]` warning on a joint while motor is active is critical** —
