@@ -1810,7 +1810,7 @@ def print_help():
     print("  assist [<0.0..1.0>] show or set assist scale (fraction of model output)")
     print("  dryrun [on|off]    toggle (or set) dry-run mode (suppress torque sends)")
     print("  ema [<alpha>|off]  show/set EMA smoothing on the output torque")
-    print("  outrate [<hz>]     show/set torque send rate (Hz; default 10)")
+    print("  outrate [<hz>]     show/set torque send rate (Hz; default 30)")
     print("  h                  show this help")
     print("  quit               exit (broadcasts ESTOP first)")
     print()
