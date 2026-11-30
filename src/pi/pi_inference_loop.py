@@ -18,6 +18,10 @@ The REPL only exposes operator-level commands:
     status   - print last prediction, cycle stats, and joint liveness
     quit     - exit (broadcasts ESTOP first)
 
+Background threads print through say(): on a terminal each message lands above
+the prompt and the typed text is redrawn; repeats fold into one summary. The
+loop prints nothing while healthy; use status to see it running.
+
 Window assembly follows ml_control_interface.md v1.0.0:
     indices 0-5    left thigh IMU  (accel xyz m/s^2, gyro xyz rad/s)
     indices 6-11   left shank IMU
@@ -287,8 +291,128 @@ loop_stats = {
     "degraded_joints": None,  # --allow-degraded: "joint: reason; ..." this cycle
 }
 
+
+# ─────────────────────────── Console output ───────────────────────────
+
+# Background messages: up to REPEAT_BURST per key print within REPEAT_WINDOW_S;
+# later ones fold into one summary that shows the latest, so no state is hidden.
+REPEAT_WINDOW_S = 10.0
+REPEAT_BURST    = 2
+
 # Shutdown waits out the listener's bus.recv(timeout=1.0) before closing the bus.
 LISTENER_JOIN_S = 1.5
+
+
+class ConsoleOutput:
+    """Serialize background messages with the operator prompt.
+
+    On a terminal with readline, a message goes above the prompt and the typed
+    text is redrawn, so the submitted line is always the visible one. Otherwise
+    each message is a plain line. Terminal errors never reach worker threads.
+    """
+
+    def __init__(self, stream=None, clock=time.monotonic, interactive=False, line_buffer=None):
+        self.stream = stream
+        self.clock = clock
+        self.interactive = interactive
+        self.line_buffer = line_buffer or (lambda: "")
+        self.lock = threading.Lock()
+        self.prompt = "> "
+        self.reading = False
+        self.repeats = {}  # key -> [window start, printed, folded, latest message]
+
+    def attach_terminal(self):
+        """Redraw the prompt only with a terminal on both ends and readline available."""
+
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return
+
+        try:
+            import readline  # input() then edits lines and exposes the typed text.
+        except ImportError:
+            return
+
+        with self.lock:
+            self.interactive = True
+            self.line_buffer = readline.get_line_buffer
+
+    def read_command(self, prompt="> ", read=None):
+        """input() with the prompt known to say(), so a message can redraw it."""
+
+        with self.lock:
+            self.prompt = prompt
+            self.reading = True
+
+        try:
+            return (read or input)(prompt)
+        finally:
+            with self.lock:
+                self.reading = False
+
+    def say(self, message, key=None):
+        """Print from any thread; past REPEAT_BURST per key and window, fold into a summary."""
+
+        with self.lock:
+            if key is not None:
+                now = self.clock()
+                self._close_window(key, now)
+                entry = self.repeats.setdefault(key, [now, 0, 0, None])
+
+                if entry[1] >= REPEAT_BURST:
+                    entry[2] += 1
+                    entry[3] = message
+
+                    return
+
+                entry[1] += 1
+
+            self._emit(message)
+
+    def flush_repeats(self):
+        """Print one summary per key whose window ended with folded messages."""
+
+        with self.lock:
+            now = self.clock()
+
+            for key in list(self.repeats):
+                self._close_window(key, now)
+
+    def _close_window(self, key, now):
+        entry = self.repeats.get(key)
+
+        if (entry is None or now - entry[0] < REPEAT_WINDOW_S):
+            return
+
+        del self.repeats[key]
+
+        if entry[2]:
+            # Still repeating: keep folding, at most one summary per window.
+            self.repeats[key] = [now, REPEAT_BURST, 0, None]
+            self._emit(f"{entry[3]} (+{entry[2]} more in {REPEAT_WINDOW_S:.0f} s, latest shown)")
+
+    def _emit(self, message):
+        if (self.interactive and self.reading):
+            self._write(f"\r\x1b[K{message}\n{self.prompt}{self.line_buffer()}")
+        else:
+            self._write(f"{message}\n")
+
+    def _write(self, text):
+        stream = sys.stdout if self.stream is None else self.stream
+
+        try:
+            stream.write(text)
+            stream.flush()
+        except (OSError, ValueError):
+            pass  # A hung-up or closed terminal must not stop a worker thread.
+
+
+console_out = ConsoleOutput()
+
+
+def say(message: str, key: str | None = None):
+    """Print a background message through console_out; `key` folds repeats."""
+
+    console_out.say(message, key)
 
 
 # ─────────────────────────── CAN listener ───────────────────────────
@@ -334,7 +458,7 @@ def _process_msg(msg: can.Message):
         # A software ESTOP from another Pi must stop this sender too.
         estop_latched.set()
         loop_stop_evt.set()
-        print(f"\n[ESTOP] reason {msg.data[0]}; control loop stopped")
+        say(f"[ESTOP] reason {msg.data[0]}; control loop stopped", key="estop-rx")
         return
     pair = imu_receiver.process(msg)
     if pair is None:
@@ -396,7 +520,7 @@ def can_listener(bus: can.Bus):
             if not isinstance(e, can.CanError):
                 raise
 
-            print(f"\n[CAN] bus recv error: {e} (retry in 0.5 s)")
+            say(f"[CAN] bus recv error: {e} (retry in 0.5 s)", key="can-recv")
             sleep(0.5)
 
             continue
@@ -405,7 +529,7 @@ def can_listener(bus: can.Bus):
         try:
             process_msg(msg)
         except Exception as e:
-            print(f"\n[CAN] error processing frame 0x{msg.arbitration_id:X}: {e}")
+            say(f"[CAN] error processing frame 0x{msg.arbitration_id:X}: {e}", key="can-frame")
 
 
 def close_can(bus: can.Bus, listener: threading.Thread):
@@ -424,7 +548,7 @@ def stale_watchdog():
 
 
 def _watchdog_tick(now: float):
-    """Mark stale joints as before and announce each stale/resumed change."""
+    """Mark stale joints as before, announce each stale/resumed change, flush folded repeats."""
 
     messages = []
 
@@ -445,8 +569,10 @@ def _watchdog_tick(now: float):
                                  else f"[ALIVE] {NODES[nid]} traffic resumed"))
 
     # Print outside status_lock so a slow terminal cannot hold up the CAN listener.
-    for _, message in messages:
-        print(f"\n{message}")
+    for name, message in messages:
+        say(message, key=f"stale:{name}")
+
+    console_out.flush_repeats()
 
 
 # ─────────────────────────── Inference HTTP ───────────────────────────
@@ -708,7 +834,7 @@ def control_loop(bus: can.Bus):
     # instantly using pre-`start` data, causing inference to fire on a
     # window the operator never expected.
     start_t_s = time.time()
-    print(f"[loop] waiting for {WINDOW_SPAN_S:.2f} s of fresh data...")
+    say(f"[loop] waiting for {WINDOW_SPAN_S:.2f} s of fresh data...")
     last_why = None
     last_print = 0.0
     while not loop_stop_evt.is_set():
@@ -717,7 +843,7 @@ def control_loop(bus: can.Bus):
             break
         now = time.monotonic()
         if why != last_why or (now - last_print) > 5.0:
-            print(f"[loop] {why}")
+            say(f"[loop] {why}")
             last_why = why
             last_print = now
         if loop_stop_evt.wait(0.5):
@@ -731,12 +857,12 @@ def control_loop(bus: can.Bus):
     expected_joints = {nid for nid in NODES if joint_is_online(nid)}
     offline = sorted(NODES[nid] for nid in NODES if nid not in expected_joints)
     if offline:
-        print(f"[loop] WARNING: degraded mode -- offline joints (zero-filled): "
-              f"{', '.join(offline)}")
-        print("[loop] --allow-degraded: those joints get zero torque" if ALLOW_DEGRADED
-              else "[loop] dry-run only: no torque requests are transmitted")
-    print("[loop] buffers ready; entering control loop at "
-          f"{CONTROL_HZ} Hz")
+        say(f"[loop] WARNING: degraded mode -- offline joints (zero-filled): "
+            f"{', '.join(offline)}")
+        say("[loop] --allow-degraded: those joints get zero torque" if ALLOW_DEGRADED
+            else "[loop] dry-run only: no torque requests are transmitted")
+    say("[loop] buffers ready; entering control loop at "
+        f"{CONTROL_HZ} Hz (quiet while healthy; 'status' to check)")
 
     with loop_state_lock:
         loop_stats["running"] = True
@@ -754,8 +880,8 @@ def control_loop(bus: can.Bus):
                             if (reason := _joint_unready(nid, start_t_s)) is not None}
                 if set(degraded) != was_degraded:
                     names = ", ".join(NODES[nid] for nid in degraded)
-                    print(f"\n[loop] degraded: {names} -- zero-filled input, zero torque" if degraded
-                          else "\n[loop] all joints ready; full output resumed")
+                    say(f"[loop] degraded: {names} -- zero-filled input, zero torque" if degraded
+                        else "[loop] all joints ready; full output resumed", key="degraded")
             else:
                 # Recheck both IMU pairing and independent motor feedback.
                 required = expected_joints if DRY_RUN else set(NODES)
@@ -821,8 +947,8 @@ def control_loop(bus: can.Bus):
                     consecutive_fails += 1
                     with loop_state_lock:
                         loop_stats["infer_fails"] += 1
-                    print(f"\n[loop] inference failed ({consecutive_fails}/"
-                          f"{MAX_CONSECUTIVE_FAILS}): {e}")
+                    say(f"[loop] inference failed ({consecutive_fails}/"
+                        f"{MAX_CONSECUTIVE_FAILS}): {e}", key="infer-fail")
                     if consecutive_fails >= MAX_CONSECUTIVE_FAILS:
                         trip_estop(bus, "inference failed repeatedly")
                         return
@@ -939,8 +1065,8 @@ def control_loop(bus: can.Bus):
                     pass
         with loop_state_lock:
             loop_stats["running"] = False
-        print("[loop] stopped"
-              + ("" if DRY_RUN else "; zero torque requests attempted"))
+        say("[loop] stopped"
+            + ("" if DRY_RUN else "; zero torque requests attempted"))
 
 
 # Joint order used for all per-joint log columns. Stable so column indices
@@ -1134,7 +1260,7 @@ def session_logger(log_path: Path, stop_evt: threading.Event):
                 writer.writerow(_log_row())
                 fh.flush()
             except Exception as e:
-                print(f"\n[log] write failed: {e}")
+                say(f"[log] write failed: {e}", key="log")
             next_tick += LOG_INTERVAL_S
             sleep_for = next_tick - time.monotonic()
             if sleep_for > 0:
@@ -1147,14 +1273,14 @@ def session_logger(log_path: Path, stop_evt: threading.Event):
 def trip_estop(bus: can.Bus, reason: str):
     estop_latched.set()
     loop_stop_evt.set()
-    print(f"\n[FAULT] {reason} -- broadcasting ESTOP")
+    say(f"[FAULT] {reason} -- broadcasting ESTOP")
     with loop_state_lock:
         loop_stats["last_fault"] = reason
     try:
         can_system.send_estop(bus, can_common.NODE_PI,
                               can_system.ESTOP_SOFTWARE)
     except can.CanError as e:
-        print(f"[FAULT] ESTOP send failed: {e}")
+        say(f"[FAULT] ESTOP send failed: {e}")
     loop_stop_evt.set()
 
 
@@ -1635,6 +1761,7 @@ def main():
         print(f"  hint: sudo ip link set {channel} up type can bitrate 1000000")
         sys.exit(1)
 
+    console_out.attach_terminal()
     listener = threading.Thread(target=can_listener, args=(bus,), daemon=True)
     listener.start()
     threading.Thread(target=stale_watchdog, daemon=True).start()
@@ -1653,7 +1780,7 @@ def main():
     try:
         while True:
             try:
-                raw = input("> ")
+                raw = console_out.read_command("> ")
             except EOFError:
                 break
             if not handle_command(bus, raw):
