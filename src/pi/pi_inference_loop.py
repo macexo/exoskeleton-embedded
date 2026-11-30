@@ -256,6 +256,9 @@ last_seen           = {nid: None for nid in NODES}
 last_imu_timestamp  = {nid: None for nid in NODES}
 stale_state         = {nid: False for nid in NODES}
 status_lock         = threading.Lock()
+# Watchdog-only: liveness last announced.
+# process_msg clears stale_state on every pair, so it never showed [ALIVE].
+stale_announced     = {nid: False for nid in NODES}
 
 # ── Loop state ──
 loop_thread:    threading.Thread | None = None
@@ -417,19 +420,33 @@ def close_can(bus: can.Bus, listener: threading.Thread):
 def stale_watchdog():
     while True:
         sleep(WATCHDOG_INTERVAL_S)
-        now = time.monotonic()
-        with status_lock:
-            for nid, last in last_seen.items():
-                if last is None:
-                    continue
-                age = now - last
-                is_stale = age > STALE_THRESHOLD_S
-                if is_stale and not stale_state[nid]:
-                    print(f"\n[STALE] {NODES[nid]} silent for {age:.1f}s")
-                    stale_state[nid] = True
-                elif not is_stale and stale_state[nid]:
-                    print(f"\n[ALIVE] {NODES[nid]} traffic resumed")
-                    stale_state[nid] = False
+        _watchdog_tick(time.monotonic())
+
+
+def _watchdog_tick(now: float):
+    """Mark stale joints as before and announce each stale/resumed change."""
+
+    messages = []
+
+    with status_lock:
+        for nid, last in last_seen.items():
+            if last is None:
+                continue
+            age = now - last
+            is_stale = age > STALE_THRESHOLD_S
+            if is_stale and not stale_state[nid]:
+                stale_state[nid] = True
+            elif not is_stale and stale_state[nid]:
+                stale_state[nid] = False
+
+            if is_stale != stale_announced[nid]:
+                stale_announced[nid] = is_stale
+                messages.append((NODES[nid], f"[STALE] {NODES[nid]} silent for {age:.1f}s" if is_stale
+                                 else f"[ALIVE] {NODES[nid]} traffic resumed"))
+
+    # Print outside status_lock so a slow terminal cannot hold up the CAN listener.
+    for _, message in messages:
+        print(f"\n{message}")
 
 
 # ─────────────────────────── Inference HTTP ───────────────────────────
