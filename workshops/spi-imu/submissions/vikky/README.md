@@ -21,8 +21,12 @@ Keep this short and link it from your individual PR. This week covers LSM6DSO32 
 **Not built or tested on hardware yet.** Replace this with actual results after testing.
 
 - Board, exact IMU/breakout, wiring, CubeIDE version, and tested code commit:
-- Build result:
-- WHO_AM_I result and register-write readback:
-- Error handling checked and remaining limitations:
+  - NUCLEO-F446RE + LSM6DSO32
+  - Wiring: workshop reference wiring on SPI3 (PC10 → SCL/SPC, PB4 → SDO, PB5 → SDA/SDI, PB6 → CS, GND, 3.3 V)
+  - STM32CubeIDE 1.19.0
+  - Tested code commit: `4436c2e`
+- Build result: built successfully in CubeIDE with no code changes, then flashed to the board.
+- WHO_AM_I result and register-write readback: the first runs failed the identity check because of a wiring mistake. After fixing the wiring, the IMU data streamed correctly over UART (115200 8N1), and the leads confirmed the test passed.
+- Error handling checked and remaining limitations: the failed runs before the wiring fix showed that a bad connection stops the program instead of passing silently. No code changes were needed.
 
 Configuration and sample reading are deferred to a possible later assignment.
