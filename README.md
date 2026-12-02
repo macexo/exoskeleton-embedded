@@ -6,7 +6,7 @@ Embedded firmware and Raspberry Pi software for the McMaster Exoskeleton project
 
 For the November SPI workshop, follow [NOVEMBER_WORKSHOP.md](NOVEMBER_WORKSHOP.md).
 
-Use `src/` for application integration, `apis/` for reusable drivers and interfaces, `testing/` for standalone hardware experiments, and `workshops/` for learning exercises and member submissions.
+Use `src/` for application integration, `apis/` for reusable drivers and interfaces, `data/` for recorded bench and full-suit test logs, `testing/` for standalone hardware experiments, and `workshops/` for learning exercises and member submissions.
 
 Follow each project's README or local testing instructions for its tools, board, wiring, and validation steps. Hardware experiments from previous development remain available as references. Project folders may include:
 
@@ -18,6 +18,8 @@ Follow each project's README or local testing instructions for its tools, board,
 ```text
 exoskeleton-embedded/
 ├── apis/                        # Reusable sensor, motor, and CAN interfaces
+├── data/                        # Recorded bench and full-suit test logs
+│   └── 2026-11-28-full-suit/    # Nov 28, 2026 full-suit walking test CSVs
 ├── src/
 │   ├── stm32/                   # STM32 application projects
 │   └── pi/                      # Raspberry Pi application code
