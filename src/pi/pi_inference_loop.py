@@ -47,7 +47,7 @@ Usage:
     python3 pi_inference_loop.py [can_interface] [assist_scale]
     # can_interface defaults to can1
     # assist_scale is a fraction in [0.0, 1.0] applied to every torque output
-    # (e.g. 0.2 = 20% assistance). Defaults to 1.0 (full model output).
+    # (e.g. 0.2 = 20% assistance). Defaults to ASSIST_SCALE (0.2).
     python3 pi_inference_loop.py can1 0.2 --allow-degraded
     # Bench data collection: missing/stale joints are zero-filled and get zero
     # torque instead of stopping the loop with ESTOP.
@@ -1873,7 +1873,7 @@ def main():
     global ASSIST_SCALE, motor_map, feedback_source, DRY_RUN, ALLOW_DEGRADED
     parser = argparse.ArgumentParser(description="V3 SPI IMU torque-controller Pi application")
     parser.add_argument("channel", nargs="?", default="can1")
-    parser.add_argument("assist_scale", nargs="?", type=float, default=1.0)
+    parser.add_argument("assist_scale", nargs="?", type=float, default=ASSIST_SCALE)
     parser.add_argument("--feedback-source", choices=can_v3.FEEDBACK_SOURCES,
                         default="forwarded", help="forwarded PR4 status (default) or raw direct0x29")
     parser.add_argument("--motor-map", type=can_v3.parse_motor_map,
