@@ -16,7 +16,12 @@ The REPL only exposes operator-level commands:
     start    - launch the closed-loop control loop in a background thread
     estop    - broadcast ESTOP and stop the loop
     status   - print last prediction, cycle stats, and joint liveness
+    watch    - live view redrawn in place until Enter; a typed command then runs
     quit     - exit (broadcasts ESTOP first)
+
+Background threads print through say(): on a terminal each message lands above
+the prompt and the typed text is redrawn; repeats fold into one summary. The
+loop prints nothing while healthy; use status or watch to see it running.
 
 Window assembly follows ml_control_interface.md v1.0.0:
     indices 0-5    left thigh IMU  (accel xyz m/s^2, gyro xyz rad/s)
@@ -52,6 +57,8 @@ import argparse
 import csv
 import datetime
 import math
+import select
+import shutil
 import sys
 import threading
 import time
@@ -256,6 +263,10 @@ last_seen           = {nid: None for nid in NODES}
 last_imu_timestamp  = {nid: None for nid in NODES}
 stale_state         = {nid: False for nid in NODES}
 status_lock         = threading.Lock()
+# Watchdog-only: liveness last announced, and stale transitions this session.
+# process_msg clears stale_state on every pair, so it never showed [ALIVE].
+stale_announced     = {nid: False for nid in NODES}
+stale_drops         = {nid: 0 for nid in NODES}
 
 # ── Loop state ──
 loop_thread:    threading.Thread | None = None
@@ -283,6 +294,181 @@ loop_stats = {
     "hip_r_cooldown_s": None,
     "degraded_joints": None,  # --allow-degraded: "joint: reason; ..." this cycle
 }
+
+
+# ─────────────────────────── Console output ───────────────────────────
+
+# Background messages: up to REPEAT_BURST per key print within REPEAT_WINDOW_S;
+# later ones fold into one summary that shows the latest, so no state is hidden.
+REPEAT_WINDOW_S = 10.0
+REPEAT_BURST    = 2
+
+# `watch` view: redraw period, recent messages shown and the fixed frame height.
+WATCH_PERIOD_S    = 0.5
+WATCH_EVENT_LINES = 3
+WATCH_LINES       = 4 + len(NODES) + 1 + WATCH_EVENT_LINES
+
+# Short forms of _joint_unready() reasons, so a watch row fits 80 columns.
+WATCH_REASONS = {
+    "missing/stale V3 IMU pairs": "no IMU pairs",
+    "missing/stale/faulted motor encoder": "no encoder",
+}
+
+# Shutdown waits out the listener's bus.recv(timeout=1.0) before closing the bus.
+LISTENER_JOIN_S = 1.5
+
+
+class ConsoleOutput:
+    """Serialize background messages with the operator prompt and the `watch` view.
+
+    On a terminal with readline, a message goes above the prompt and the typed
+    text is redrawn, so the submitted line is always the visible one. Otherwise
+    each message is a plain line. Terminal errors never reach worker threads.
+    """
+
+    def __init__(self, stream=None, clock=time.monotonic, interactive=False, line_buffer=None, columns=None):
+        self.stream = stream
+        self.clock = clock
+        self.interactive = interactive
+        self.line_buffer = line_buffer or (lambda: "")
+        self.columns = columns or (lambda: shutil.get_terminal_size().columns)
+        self.lock = threading.Lock()
+        self.prompt = "> "
+        self.reading = False
+        self.watch_lines = None  # lines drawn by `watch`; None when not watching
+        self.held = []  # messages that arrived during `watch`
+        self.events = deque(maxlen=WATCH_EVENT_LINES)
+        self.repeats = {}  # key -> [window start, printed, folded, latest message]
+
+    def attach_terminal(self):
+        """Redraw the prompt only with a terminal on both ends and readline available."""
+
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return
+
+        try:
+            import readline  # input() then edits lines and exposes the typed text.
+        except ImportError:
+            return
+
+        with self.lock:
+            self.interactive = True
+            self.line_buffer = readline.get_line_buffer
+
+    def read_command(self, prompt="> ", read=None):
+        """input() with the prompt known to say(), so a message can redraw it."""
+
+        with self.lock:
+            self.prompt = prompt
+            self.reading = True
+
+        try:
+            return (read or input)(prompt)
+        finally:
+            with self.lock:
+                self.reading = False
+
+    def say(self, message, key=None):
+        """Print from any thread; past REPEAT_BURST per key and window, fold into a summary."""
+
+        with self.lock:
+            if key is not None:
+                now = self.clock()
+                self._close_window(key, now)
+                entry = self.repeats.setdefault(key, [now, 0, 0, None])
+
+                if entry[1] >= REPEAT_BURST:
+                    entry[2] += 1
+                    entry[3] = message
+
+                    return
+
+                entry[1] += 1
+
+            self._emit(message)
+
+    def flush_repeats(self):
+        """Print one summary per key whose window ended with folded messages."""
+
+        with self.lock:
+            now = self.clock()
+
+            for key in list(self.repeats):
+                self._close_window(key, now)
+
+    def _close_window(self, key, now):
+        entry = self.repeats.get(key)
+
+        if (entry is None or now - entry[0] < REPEAT_WINDOW_S):
+            return
+
+        del self.repeats[key]
+
+        if entry[2]:
+            # Still repeating: keep folding, at most one summary per window.
+            self.repeats[key] = [now, REPEAT_BURST, 0, None]
+            self._emit(f"{entry[3]} (+{entry[2]} more in {REPEAT_WINDOW_S:.0f} s, latest shown)")
+
+    def _emit(self, message):
+        self.events.append(f"{datetime.datetime.now():%H:%M:%S} {message}")
+
+        if self.watch_lines is not None:
+            self.held.append(message)
+        elif (self.interactive and self.reading):
+            self._write(f"\r\x1b[K{message}\n{self.prompt}{self.line_buffer()}")
+        else:
+            self._write(f"{message}\n")
+
+    def _write(self, text):
+        stream = sys.stdout if self.stream is None else self.stream
+
+        try:
+            stream.write(text)
+            stream.flush()
+        except (OSError, ValueError):
+            pass  # A hung-up or closed terminal must not stop a worker thread.
+
+    def recent_events(self):
+        with self.lock:
+            return list(self.events)
+
+    def begin_watch(self):
+        with self.lock:
+            self.watch_lines = 0
+
+    def draw_watch(self, lines):
+        """Draw the frame and a prompt once, then redraw only the frame above the typed line."""
+
+        width = max(20, self.columns() - 1)
+        lines = [line[:width] for line in lines]
+
+        with self.lock:
+            if self.watch_lines:
+                body = "".join(f"\x1b[2K{line}\n" for line in lines)
+                self._write(f"\x1b7\x1b[{self.watch_lines}A\r{body}\x1b8")
+            else:
+                self._write("".join(f"{line}\n" for line in lines) + self.prompt)
+
+            self.watch_lines = len(lines)
+
+    def end_watch(self):
+        """Leave watch and print the messages held meanwhile, so the scrollback stays complete."""
+
+        with self.lock:
+            held, self.held = self.held, []
+            self.watch_lines = None
+
+            if held:
+                self._write("\r\x1b[K" + "".join(f"{message}\n" for message in held))
+
+
+console_out = ConsoleOutput()
+
+
+def say(message: str, key: str | None = None):
+    """Print a background message through console_out; `key` folds repeats."""
+
+    console_out.say(message, key)
 
 
 # ─────────────────────────── CAN listener ───────────────────────────
@@ -328,7 +514,7 @@ def _process_msg(msg: can.Message):
         # A software ESTOP from another Pi must stop this sender too.
         estop_latched.set()
         loop_stop_evt.set()
-        print(f"\n[ESTOP] reason {msg.data[0]}; control loop stopped")
+        say(f"[ESTOP] reason {msg.data[0]}; control loop stopped", key="estop-rx")
         return
     pair = imu_receiver.process(msg)
     if pair is None:
@@ -375,38 +561,78 @@ def _process_msg(msg: can.Message):
         stale_state[node] = False
 
 
+listener_stop_evt = threading.Event()  # set by close_can() before bus.shutdown()
+
+
 def can_listener(bus: can.Bus):
-    while True:
+    while not listener_stop_evt.is_set():
         try:
             msg = bus.recv(timeout=1.0)
-        except can.CanError as e:
-            print(f"\n[CAN] bus recv error: {e} (retry in 0.5 s)")
+        except (can.CanError, OSError, ValueError) as e:
+            # A closed socketcan bus raises ValueError (select) or EBADF (recvmsg).
+            if listener_stop_evt.is_set():
+                return
+
+            if not isinstance(e, can.CanError):
+                raise
+
+            say(f"[CAN] bus recv error: {e} (retry in 0.5 s)", key="can-recv")
             sleep(0.5)
+
             continue
         if msg is None:
             continue
         try:
             process_msg(msg)
         except Exception as e:
-            print(f"\n[CAN] error processing frame 0x{msg.arbitration_id:X}: {e}")
+            say(f"[CAN] error processing frame 0x{msg.arbitration_id:X}: {e}", key="can-frame")
+
+
+def close_can(bus: can.Bus, listener: threading.Thread):
+    """Stop the listener before closing the bus, so it never reads a closed socket."""
+
+    listener_stop_evt.set()
+    listener.join(timeout=LISTENER_JOIN_S)
+    bus.shutdown()
+    print("CAN bus closed")
 
 
 def stale_watchdog():
     while True:
         sleep(WATCHDOG_INTERVAL_S)
-        now = time.monotonic()
-        with status_lock:
-            for nid, last in last_seen.items():
-                if last is None:
-                    continue
-                age = now - last
-                is_stale = age > STALE_THRESHOLD_S
-                if is_stale and not stale_state[nid]:
-                    print(f"\n[STALE] {NODES[nid]} silent for {age:.1f}s")
-                    stale_state[nid] = True
-                elif not is_stale and stale_state[nid]:
-                    print(f"\n[ALIVE] {NODES[nid]} traffic resumed")
-                    stale_state[nid] = False
+        _watchdog_tick(time.monotonic())
+
+
+def _watchdog_tick(now: float):
+    """Mark stale joints as before, announce each stale/resumed change, flush folded repeats."""
+
+    messages = []
+
+    with status_lock:
+        for nid, last in last_seen.items():
+            if last is None:
+                continue
+            age = now - last
+            is_stale = age > STALE_THRESHOLD_S
+            if is_stale and not stale_state[nid]:
+                stale_state[nid] = True
+            elif not is_stale and stale_state[nid]:
+                stale_state[nid] = False
+
+            if is_stale != stale_announced[nid]:
+                stale_announced[nid] = is_stale
+
+                if is_stale:
+                    stale_drops[nid] += 1
+
+                messages.append((NODES[nid], f"[STALE] {NODES[nid]} silent for {age:.1f}s" if is_stale
+                                 else f"[ALIVE] {NODES[nid]} traffic resumed"))
+
+    # Print outside status_lock so a slow terminal cannot hold up the CAN listener.
+    for name, message in messages:
+        say(message, key=f"stale:{name}")
+
+    console_out.flush_repeats()
 
 
 # ─────────────────────────── Inference HTTP ───────────────────────────
@@ -668,7 +894,7 @@ def control_loop(bus: can.Bus):
     # instantly using pre-`start` data, causing inference to fire on a
     # window the operator never expected.
     start_t_s = time.time()
-    print(f"[loop] waiting for {WINDOW_SPAN_S:.2f} s of fresh data...")
+    say(f"[loop] waiting for {WINDOW_SPAN_S:.2f} s of fresh data...")
     last_why = None
     last_print = 0.0
     while not loop_stop_evt.is_set():
@@ -677,7 +903,7 @@ def control_loop(bus: can.Bus):
             break
         now = time.monotonic()
         if why != last_why or (now - last_print) > 5.0:
-            print(f"[loop] {why}")
+            say(f"[loop] {why}")
             last_why = why
             last_print = now
         if loop_stop_evt.wait(0.5):
@@ -691,12 +917,12 @@ def control_loop(bus: can.Bus):
     expected_joints = {nid for nid in NODES if joint_is_online(nid)}
     offline = sorted(NODES[nid] for nid in NODES if nid not in expected_joints)
     if offline:
-        print(f"[loop] WARNING: degraded mode -- offline joints (zero-filled): "
-              f"{', '.join(offline)}")
-        print("[loop] --allow-degraded: those joints get zero torque" if ALLOW_DEGRADED
-              else "[loop] dry-run only: no torque requests are transmitted")
-    print("[loop] buffers ready; entering control loop at "
-          f"{CONTROL_HZ} Hz")
+        say(f"[loop] WARNING: degraded mode -- offline joints (zero-filled): "
+            f"{', '.join(offline)}")
+        say("[loop] --allow-degraded: those joints get zero torque" if ALLOW_DEGRADED
+            else "[loop] dry-run only: no torque requests are transmitted")
+    say("[loop] buffers ready; entering control loop at "
+        f"{CONTROL_HZ} Hz (quiet while healthy; 'watch' or 'status' to check)")
 
     with loop_state_lock:
         loop_stats["running"] = True
@@ -714,8 +940,8 @@ def control_loop(bus: can.Bus):
                             if (reason := _joint_unready(nid, start_t_s)) is not None}
                 if set(degraded) != was_degraded:
                     names = ", ".join(NODES[nid] for nid in degraded)
-                    print(f"\n[loop] degraded: {names} -- zero-filled input, zero torque" if degraded
-                          else "\n[loop] all joints ready; full output resumed")
+                    say(f"[loop] degraded: {names} -- zero-filled input, zero torque" if degraded
+                        else "[loop] all joints ready; full output resumed", key="degraded")
             else:
                 # Recheck both IMU pairing and independent motor feedback.
                 required = expected_joints if DRY_RUN else set(NODES)
@@ -781,8 +1007,8 @@ def control_loop(bus: can.Bus):
                     consecutive_fails += 1
                     with loop_state_lock:
                         loop_stats["infer_fails"] += 1
-                    print(f"\n[loop] inference failed ({consecutive_fails}/"
-                          f"{MAX_CONSECUTIVE_FAILS}): {e}")
+                    say(f"[loop] inference failed ({consecutive_fails}/"
+                        f"{MAX_CONSECUTIVE_FAILS}): {e}", key="infer-fail")
                     if consecutive_fails >= MAX_CONSECUTIVE_FAILS:
                         trip_estop(bus, "inference failed repeatedly")
                         return
@@ -899,8 +1125,8 @@ def control_loop(bus: can.Bus):
                     pass
         with loop_state_lock:
             loop_stats["running"] = False
-        print("[loop] stopped"
-              + ("" if DRY_RUN else "; zero torque requests attempted"))
+        say("[loop] stopped"
+            + ("" if DRY_RUN else "; zero torque requests attempted"))
 
 
 # Joint order used for all per-joint log columns. Stable so column indices
@@ -1094,7 +1320,7 @@ def session_logger(log_path: Path, stop_evt: threading.Event):
                 writer.writerow(_log_row())
                 fh.flush()
             except Exception as e:
-                print(f"\n[log] write failed: {e}")
+                say(f"[log] write failed: {e}", key="log")
             next_tick += LOG_INTERVAL_S
             sleep_for = next_tick - time.monotonic()
             if sleep_for > 0:
@@ -1107,14 +1333,14 @@ def session_logger(log_path: Path, stop_evt: threading.Event):
 def trip_estop(bus: can.Bus, reason: str):
     estop_latched.set()
     loop_stop_evt.set()
-    print(f"\n[FAULT] {reason} -- broadcasting ESTOP")
+    say(f"[FAULT] {reason} -- broadcasting ESTOP")
     with loop_state_lock:
         loop_stats["last_fault"] = reason
     try:
         can_system.send_estop(bus, can_common.NODE_PI,
                               can_system.ESTOP_SOFTWARE)
     except can.CanError as e:
-        print(f"[FAULT] ESTOP send failed: {e}")
+        say(f"[FAULT] ESTOP send failed: {e}")
     loop_stop_evt.set()
 
 
@@ -1155,7 +1381,7 @@ def cmd_start(bus: can.Bus):
         target=control_loop, args=(bus,), daemon=True
     )
     loop_thread.start()
-    print("loop started (use 'estop' to stop, 'status' to inspect)")
+    print("loop started (use 'estop' to stop, 'status' or 'watch' to inspect)")
 
 
 def cmd_estop(bus: can.Bus):
@@ -1469,6 +1695,108 @@ def cmd_status():
               f"dt={dt_s}  rate={hz_s}")
 
 
+def _watch_row(nid: int, sent: float | None, degraded: dict[str, str], gates: dict, now: float) -> str:
+    online = joint_is_online(nid)
+
+    with status_lock:
+        last = last_seen[nid]
+        drops = stale_drops[nid]
+
+    with state_lock:
+        joint = joints[nid]
+        motor = dict(joint["motor"]) if joint["motor"] is not None else None
+        setpoint = joint["current_setpoint"]
+        intervals = list(joint["intervals_ms"])
+
+    imu = "absent" if last is None else ("ok" if online else "STALE")
+    age = "--" if last is None else f"{max(0.0, now - last):.1f}"
+    hz = f"{1000.0 * len(intervals) / sum(intervals):.0f}" if (intervals and sum(intervals) > 0) else "--"
+    pos = iq = "--"
+
+    if (motor is not None and can_v3.fresh_motor(motor, now)):
+        pos, iq = f"{motor['position']:+.1f}", f"{motor['phase_current']:+.2f}"
+    elif motor is not None:
+        pos = "stale"
+
+    set_a = "--" if setpoint is None else f"{setpoint[0]:+.2f}"
+    sent_nm = "--" if sent is None else f"{sent:+.2f}"
+    gated, cooldown = gates.get(nid, (False, None))
+    name = NODES[nid]
+
+    if name in degraded:
+        state = f"degraded: {WATCH_REASONS.get(degraded[name], degraded[name])}"
+    elif gated:
+        state = "GATED" + (f" {cooldown:.1f}s" if cooldown else "")
+    else:
+        state = "ok"
+
+    if drops:
+        state += f", {drops} drops"
+
+    return f"{name:<10} {imu:<6} {age:>4} {hz:>3} {pos:>6} {iq:>6} {set_a:>6} {sent_nm:>6}  {state}"
+
+
+def _watch_frame(previous: tuple[float, int] | None = None, now: float | None = None) -> tuple[list[str], tuple[float, int]]:
+    """WATCH_LINES of live state; `previous` is the last frame's (time, cycles) for the loop rate."""
+
+    now = time.monotonic() if now is None else now
+
+    with loop_state_lock:
+        stats = dict(loop_stats)
+
+    rate = "-- Hz"
+
+    if (previous is not None and now > previous[0]):
+        rate = f"{max(0.0, (stats['cycles'] - previous[1]) / (now - previous[0])):.1f} Hz"
+
+    cycle_ms = "--" if stats["last_cycle_ms"] is None else f"{stats['last_cycle_ms']:.1f}"
+    infer_ms = "--" if stats["last_infer_ms"] is None else f"{stats['last_infer_ms']:.1f}"
+    lines = [
+        f"watch {datetime.datetime.now():%H:%M:%S}  Enter: prompt  command+Enter: run it  Ctrl+C: ESTOP and exit",
+        f"loop {'RUNNING' if stats['running'] else 'stopped'} {rate}  cycles {stats['cycles']}  "
+        f"cycle {cycle_ms} ms  infer {infer_ms} ms",
+        f"assist {ASSIST_SCALE:.2f}  {'DRY-RUN' if DRY_RUN else 'live'}  {'ESTOP LATCHED' if estop_latched.is_set() else 'no ESTOP'}  "
+        f"fails {stats['infer_fails']}  overruns {stats['overruns']}  fault: {stats['last_fault'] or '-'}",
+        f"{'joint':<10} {'imu':<6} {'age':>4} {'Hz':>3} {'pos':>6} {'iq A':>6} {'set A':>6} {'out Nm':>6}  state",
+    ]
+    degraded = dict(part.split(": ", 1) for part in (stats["degraded_joints"] or "").split("; ") if ": " in part)
+    gates = {can_common.NODE_LEFT_HIP: (stats["hip_l_gated"], stats["hip_l_cooldown_s"]),
+             can_common.NODE_RIGHT_HIP: (stats["hip_r_gated"], stats["hip_r_cooldown_s"])}
+
+    for nid, sent in zip(OUTPUT_NODE_ORDER, stats["last_pred_nm"] or (None,) * len(OUTPUT_NODE_ORDER)):
+        lines.append(_watch_row(nid, sent, degraded, gates, now))
+
+    events = console_out.recent_events()
+    lines.append("recent messages:")
+    lines += [f"  {event}" for event in events] + [""] * (WATCH_EVENT_LINES - len(events))
+
+    return lines, (now, stats["cycles"])
+
+
+def cmd_watch(stdin=None) -> str:
+    """Redraw the live view in place until Enter; return the line typed meanwhile."""
+
+    if not console_out.interactive:
+        print("watch needs an interactive terminal with readline; use status")
+
+        return ""
+
+    stdin = sys.stdin if stdin is None else stdin
+    previous = None
+    console_out.begin_watch()
+
+    try:
+        while True:
+            lines, previous = _watch_frame(previous)
+            console_out.draw_watch(lines)
+            ready, _, _ = select.select([stdin], [], [], WATCH_PERIOD_S)
+
+            if ready:
+                return stdin.readline().strip()
+    finally:
+        console_out.end_watch()
+
+
 def print_help():
     print("\ncommands:")
     print("  health             probe /health and /predict_msgpack with zeros")
@@ -1476,12 +1804,13 @@ def print_help():
     print("  estop              broadcast ESTOP and stop the loop")
     print("  reset              stop loop, request PR4 reset (0x67), discard input history")
     print("  status             show cycle stats, last prediction, joint liveness")
+    print("  watch              live view, redrawn until Enter (a typed command then runs)")
     print("  zeroenc [<joint>...|all|none]  show/set which joints force encoder=0")
     print("  mirrorknee [on|off] toggle (or set) MIRROR_KNEE_TO_HIP at runtime")
     print("  assist [<0.0..1.0>] show or set assist scale (fraction of model output)")
     print("  dryrun [on|off]    toggle (or set) dry-run mode (suppress torque sends)")
     print("  ema [<alpha>|off]  show/set EMA smoothing on the output torque")
-    print("  outrate [<hz>]     show/set torque send rate (Hz; default 10)")
+    print("  outrate [<hz>]     show/set torque send rate (Hz; default 30)")
     print("  h                  show this help")
     print("  quit               exit (broadcasts ESTOP first)")
     print()
@@ -1512,6 +1841,10 @@ def handle_command(bus: can.Bus, raw: str) -> bool:
     if cmd == "status":
         cmd_status()
         return True
+    if cmd == "watch":
+        line = cmd_watch()
+
+        return handle_command(bus, line) if line else True
     if cmd == "zeroenc":
         cmd_zeroenc(parts)
         return True
@@ -1595,7 +1928,9 @@ def main():
         print(f"  hint: sudo ip link set {channel} up type can bitrate 1000000")
         sys.exit(1)
 
-    threading.Thread(target=can_listener, args=(bus,), daemon=True).start()
+    console_out.attach_terminal()
+    listener = threading.Thread(target=can_listener, args=(bus,), daemon=True)
+    listener.start()
     threading.Thread(target=stale_watchdog, daemon=True).start()
 
     session_ts = datetime.datetime.now(datetime.timezone.utc).strftime(
@@ -1612,7 +1947,7 @@ def main():
     try:
         while True:
             try:
-                raw = input("> ")
+                raw = console_out.read_command("> ")
             except EOFError:
                 break
             if not handle_command(bus, raw):
@@ -1628,8 +1963,7 @@ def main():
             pass
         if loop_thread is not None and loop_thread.is_alive():
             loop_thread.join(timeout=1.0)
-        bus.shutdown()
-        print("CAN bus closed")
+        close_can(bus, listener)
 
 
 if __name__ == "__main__":
