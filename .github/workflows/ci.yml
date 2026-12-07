@@ -32,5 +32,9 @@ jobs:
       - name: Compile the torque controller
         run: .github/scripts/compile-firmware.sh src/stm32/torque-controller
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11" # what the Pi runs
+
       - name: Check the Pi code for syntax errors
         run: python3 -m compileall -q src/pi apis/can/python
