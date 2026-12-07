@@ -18,7 +18,7 @@ The unit runs the same `ip link` command we used to type by hand, so `systemctl 
 
 ## First-time setup
 
-On the laptop, from a clean checkout of `main` that includes this folder:
+On the laptop, from a checkout of `main` that includes this folder:
 
 ```bash
 src/pi/deploy/deploy.sh --dry-run <host>
@@ -44,7 +44,7 @@ src/pi/deploy/deploy.sh --dry-run <host>
 src/pi/deploy/deploy.sh <host>
 ```
 
-- It refuses to run if tracked files have uncommitted changes.
+- It refuses to run if tracked files in the copied folders have uncommitted changes. Changes elsewhere in the repo don't matter.
 - It copies from the commit (`git archive HEAD`), not the working tree. Untracked files never reach the Pi; any in the copied folders are listed so you notice.
 - It copies only files whose content changed, and never deletes on the Pi. Old logs, bench captures and hand-copied scripts stay. It lists the Pi-only `.py` files in `src/pi/` and `apis/can/python/` at the end, so stale copies such as `pi_inference_loop_12-3.py` are easy to spot. Remove those by hand once nobody needs them.
 - It prints the md5 of `pi_inference_loop.py` on the Pi before, the commit's md5, and the md5 after. It fails if the last two differ.

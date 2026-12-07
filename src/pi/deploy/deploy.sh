@@ -81,11 +81,13 @@ fi
 
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 
-# Refuse uncommitted changes to tracked files, so DEPLOYED_COMMIT is the truth
+# Refuse uncommitted changes in the copied folders: they would not be copied.
+# Changes anywhere else don't matter.
 git update-index -q --refresh || true
-if ! git diff-index --quiet HEAD --; then
-    git status --short --untracked-files=no >&2
-    die "uncommitted changes; commit or stash them first"
+# shellcheck disable=SC2086
+if ! git diff-index --quiet HEAD -- $PATHS; then
+    git status --short --untracked-files=no -- $PATHS >&2
+    die "uncommitted changes in the copied folders; commit or stash them first"
 fi
 
 # Untracked files are never copied; list the ones in the copied folders
