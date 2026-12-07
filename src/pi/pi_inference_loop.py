@@ -737,7 +737,8 @@ def joint_is_online(nid: int) -> bool:
 
 def encoder_is_ready(nid: int) -> bool:
     if nid in IMU_ONLY_JOINTS:
-        return True  # --imu-only: the angle is zero-filled by design.
+        # --imu-only: the angle is zero-filled by design, but a motor error still counts.
+        return not motor_faulted(nid)
 
     with state_lock:
         return _encoder_for_pair(nid, time.monotonic()) is not None
