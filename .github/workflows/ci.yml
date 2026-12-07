@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the ARM compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi
+
+      - name: Compile the joint controller for each joint
+        run: |
+          for joint in LEFT_HIP RIGHT_HIP LEFT_KNEE RIGHT_KNEE; do
+            echo "== $joint"
+            .github/scripts/compile-firmware.sh src/stm32/joint-controller "-DNODE_ID=CAN_NODE_$joint"
+          done
+
+      - name: Compile the torque controller
+        run: .github/scripts/compile-firmware.sh src/stm32/torque-controller
+
+      - name: Check the Pi code for syntax errors
+        run: python3 -m compileall -q src/pi apis/can/python
