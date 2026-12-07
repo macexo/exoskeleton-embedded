@@ -250,6 +250,7 @@ class SafetyTest(unittest.TestCase):
         self.assertTrue(any((message.startswith("[DROPOUT]") and "right_knee" in message) for message in self.messages))
         self.assertLess(len(bus.torques(LEFT_HIP)), 40)
         self.assertFalse(bus.estops())
+        self.assertIsNone(loop.reset_reason)  # no motor, so no reset needed
         self.assert_zero_at_exit(bus)
 
     def test_allow_degraded_with_torque_warns_at_start(self):
@@ -270,13 +271,15 @@ class SafetyTest(unittest.TestCase):
         for output_hz, check in ((loop.CONTROL_HZ, "unavailable during inference"), (30, "missing or stale")):
             with self.subTest(output_hz=output_hz):
                 self.messages.clear()
+                loop.reset_reason = None
                 bus = self.run_loop(RAW_15_NM, 200, online=lambda n, nid: not (nid == RIGHT_HIP and n >= 20), output_hz=output_hz)
 
                 self.assertGreater(bus.torques(LEFT_KNEE)[-2], 1.0)  # under torque until the dropout
                 self.assertLess(len(bus.torques(LEFT_KNEE)), 30)
                 self.assert_zero_at_exit(bus)
                 self.assertFalse(bus.estops())
-                self.assertIsNone(loop.reset_reason)
+                self.assertIn("right_hip", loop.reset_reason)  # its board may have rebooted and moved its zero
+                self.assertIn("start refused", self.output(loop.cmd_start, bus))
                 self.assertTrue(loop.loop_stats["last_fault"].startswith("dropout"))
                 self.assertTrue(any((message.startswith("[DROPOUT]") and check in message) for message in self.messages))
 

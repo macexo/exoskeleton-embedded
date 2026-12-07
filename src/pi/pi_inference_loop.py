@@ -14,7 +14,8 @@ but replaces the human prompt with an automated control loop:
 The REPL only exposes operator-level commands:
     health   - probe the inference server (/health) and verify model is loaded
     start    - launch the closed-loop control loop in a background thread;
-               refused until `reset` is sent after launch and after any ESTOP
+               refused until `reset` is sent after launch, after any ESTOP and
+               after a joint with a motor drops out
     estop    - broadcast ESTOP and stop the loop
     reset    - stop the loop and request a board reset (clears the ESTOP latch)
     status   - print last prediction, cycle stats, and joint liveness
@@ -302,9 +303,10 @@ LATCH_SETPOINT_FRESH_S = 0.1   # setpoint frames arrive at 100 Hz per board
 loop_thread:    threading.Thread | None = None
 loop_stop_evt   = threading.Event()
 estop_latched   = threading.Event()
-# Boards stay latched after any ESTOP until `reset`. `start` refuses while this
-# holds a reason: set at launch, by every ESTOP sent or received and by the
-# latch check; cleared only by a sent `reset`.
+# Boards stay latched after any ESTOP until `reset`, and a board that reboots
+# zeroes its joint angle wherever the leg is. `start` refuses while this holds a
+# reason: set at launch, by every ESTOP sent or received, by the latch check and
+# when a joint with a motor drops out; cleared only by a sent `reset`.
 reset_reason: str | None = "no reset sent since launch"
 # Serialize reset cache invalidation with the single CAN listener.
 input_lock = threading.Lock()
@@ -1450,7 +1452,7 @@ def session_logger(log_path: Path, stop_evt: threading.Event):
 
 
 def require_reset(reason: str):
-    """Make `start` refuse until `reset`: a latched board ignores torque, and nothing else unlatches it."""
+    """Make `start` refuse until `reset`, which unlatches every board and zeroes the joint angles."""
 
     global reset_reason
     reset_reason = reason
@@ -1472,8 +1474,10 @@ def stop_for_dropout(bus: can.Bus, nids, what: str):
     """Dropout with a pilot: stop the loop without ESTOP; its exit sends zero torque to every joint.
 
     No input is zero-filled while torque is sent. The firmware command timeout
-    stops each motor if a zero frame is lost, and no reset is needed before the
-    next start. A motor reporting an error is a real fault and still trips ESTOP.
+    stops each motor if a zero frame is lost. A joint with a motor needs `reset`
+    before the next start, because its board may have rebooted mid-stride and
+    zeroed its angle there; an --imu-only joint does not. A motor reporting an
+    error is a real fault and still trips ESTOP.
     """
 
     faulted = sorted(NODES[nid] for nid in nids if motor_faulted(nid))
@@ -1482,6 +1486,11 @@ def stop_for_dropout(bus: can.Bus, nids, what: str):
         trip_estop(bus, f"motor fault: {faulted}")
 
         return
+
+    motors = sorted(NODES[nid] for nid in nids if nid not in IMU_ONLY_JOINTS)
+
+    if motors:
+        require_reset(f"{', '.join(motors)} dropped out, so the zero angle may be wrong")
 
     reason = f"{what}: {sorted(NODES[nid] for nid in nids)}"
     loop_stop_evt.set()
@@ -1532,7 +1541,7 @@ def cmd_start(bus: can.Bus):
         return
     with input_lock:
         if reset_reason is not None:
-            print(f"start refused: {reset_reason}; run reset first (boards stay latched after any ESTOP)")
+            print(f"start refused: {reset_reason}; run reset first, with the pilot standing straight")
 
             return
 
@@ -1986,7 +1995,7 @@ def print_help():
     print("\ncommands:")
     print("  health             probe /health and /predict_msgpack with zeros")
     print("  start              begin closed-loop control (collect -> infer -> torque)")
-    print("                     needs reset after launch and after any ESTOP")
+    print("                     needs reset after launch, any ESTOP or a motor joint dropping out")
     print("  estop              broadcast ESTOP and stop the loop")
     print("  reset              stop loop, request PR4 reset (0x67), discard input history")
     print("  status             show cycle stats, last prediction, joint liveness")

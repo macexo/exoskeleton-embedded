@@ -20,10 +20,16 @@ python3 src/pi/pi_inference_loop.py can1 0.2 --imu-only left_knee,right_knee
 python3 src/pi/pi_inference_loop.py can1 0.2 --allow-degraded
 ```
 
-In the inference loop, `start` is refused until `reset` has been sent since
-the script launched and since the last ESTOP, because latched boards ignore
-torque. While running, the loop stops with `[LATCHED]` if a board's setpoint
-stays at 0 A while it is sent at least 1 Nm for 0.5 s.
+In the inference loop, `start` is refused until `reset` has been sent:
+- since the script launched and since the last ESTOP, because latched boards
+  ignore torque;
+- since a joint with a motor last dropped out, because a board that reboots
+  sets its joint's zero angle to wherever the leg is.
+
+`reset` sets every motor's zero angle, so the pilot must be standing straight.
+
+While running, the loop stops with `[LATCHED]` if a board's setpoint stays at
+0 A while it is sent at least 1 Nm for 0.5 s.
 
 Only run one torque-producing Pi script at a time.
 
@@ -109,7 +115,8 @@ behaviour for real tests: a missing input is never zero-filled while torque is s
 `--imu-only left_knee,right_knee` is for joints whose motors are off on
 purpose. Those joints need a live IMU but no encoder; their angle is always
 zero-filled and they always get zero torque. If any joint's IMU goes stale, the
-loop stops as above.
+loop stops as above. If only `--imu-only` joints dropped out, `start` works
+again without a `reset`.
 
 `--allow-degraded` is for bench data collection while parts are not working,
 never with a pilot; the loop prints a warning when it runs with torque on:
