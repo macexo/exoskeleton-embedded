@@ -14,9 +14,16 @@ python3 src/pi/pi_can_buffer.py can1
 python3 src/pi/pi_imu_torque.py can1
 # Existing automatic controller, when its model/server and hardware are ready:
 python3 src/pi/pi_inference_loop.py can1 0.2 --dry-run
+# Knee motors off: the knees need only their IMUs (see below):
+python3 src/pi/pi_inference_loop.py can1 0.2 --imu-only left_knee,right_knee
 # Bench data collection with joints missing or unreliable (see below):
 python3 src/pi/pi_inference_loop.py can1 0.2 --allow-degraded
 ```
+
+In the inference loop, `start` is refused until `reset` has been sent since
+the script launched and since the last ESTOP, because latched boards ignore
+torque. While running, the loop stops with `[LATCHED]` if a board's setpoint
+stays at 0 A while it is sent at least 1 Nm for 0.5 s.
 
 Only run one torque-producing Pi script at a time.
 
@@ -94,19 +101,28 @@ feedback or IMUs fresh. Compare `<joint>_current_setpoint_a` with
 
 ### Degraded bench runs
 
-By default a missing or stale IMU or encoder broadcasts ESTOP and stops the
-loop, which is the behaviour for real tests. `--allow-degraded` is for bench
-data collection while parts are not working:
+By default a missing or stale IMU or encoder stops the loop and sends zero
+torque to every joint, without ESTOP; the firmware's 200 ms command timeout is
+the backstop. A motor reporting an error still broadcasts ESTOP. This is the
+behaviour for real tests: a missing input is never zero-filled while torque is sent.
+
+`--imu-only left_knee,right_knee` is for joints whose motors are off on
+purpose. Those joints need a live IMU but no encoder; their angle is always
+zero-filled and they always get zero torque. If any joint's IMU goes stale, the
+loop stops as above.
+
+`--allow-degraded` is for bench data collection while parts are not working,
+never with a pilot; the loop prints a warning when it runs with torque on:
 - The loop starts once any joint has a full window and keeps running.
-- Missing or stale joints have their model input zero-filled, as in dry-run,
-  and receive zero torque. The other joints keep model output.
+- Missing or stale joints have their model input zero-filled, as in dry-run.
+  While any input is zero-filled, every joint receives zero torque.
 - A joint whose IMU streams but whose motor is absent (e.g. knees without
   motors) keeps its real IMU data; only its angle is zero-filled, and
   `<joint>_enc_rad` stays blank. It still receives zero torque.
 - Each row's `degraded_joints` says which joints and why, so these rows can be
   filtered out later.
-- A recovered joint resumes after a fresh 1.87 s window, and its smoothing
-  restarts. If no joint has a window, inference pauses and all torque is zero.
+- A recovered joint resumes after a fresh 1.87 s window, and smoothing
+  restarts on every joint. If no joint has a window, inference pauses and all torque is zero.
 - A received ESTOP, repeated inference failures and CAN send failures still
   stop the loop.
 
