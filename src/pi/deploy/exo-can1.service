@@ -1,0 +1,19 @@
+# Brings can1 (the MCP2515 CAN HAT) up whenever it appears, including at boot.
+# restart-ms 100 restarts the controller 100 ms after a bus-off; with 0 it
+# stays off until someone resets it by hand. Installed by install-can1.sh.
+[Unit]
+Description=Bring up can1 at 1 Mbit/s with bus-off restart after 100 ms
+BindsTo=sys-subsystem-net-devices-can1.device
+After=sys-subsystem-net-devices-can1.device
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Bit timing can only change while the link is down.
+ExecStartPre=-ip link set can1 down
+ExecStart=ip link set can1 type can bitrate 1000000 sjw 2 restart-ms 100
+ExecStart=ip link set can1 up
+ExecStop=ip link set can1 down
+
+[Install]
+WantedBy=sys-subsystem-net-devices-can1.device
