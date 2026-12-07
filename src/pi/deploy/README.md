@@ -48,7 +48,7 @@ src/pi/deploy/deploy.sh <host>
 - It copies from the commit (`git archive HEAD`), not the working tree. Untracked files never reach the Pi; any in the copied folders are listed so you notice.
 - It copies only files whose content changed, and never deletes on the Pi. Old logs, bench captures and hand-copied scripts stay. It lists the Pi-only `.py` files in `src/pi/` and `apis/can/python/` at the end, so stale copies such as `pi_inference_loop_12-3.py` are easy to spot. Remove those by hand once nobody needs them.
 - It prints the md5 of `pi_inference_loop.py` on the Pi before, the commit's md5, and the md5 after. It fails if the last two differ.
-- It writes `~/embedded_2026/DEPLOYED_COMMIT`:
+- It writes `~/embedded_2026/DEPLOYED_COMMIT` last, after the md5 check. Until then the file says `commit=incomplete`, so if a deploy is interrupted, run it again.
 
   ```text
   commit=<full hash>
@@ -89,7 +89,7 @@ These belong in the pre-flight checker (SW-EMCO-015), not in these scripts:
 - `can1`'s `parentdev` is `spi1.1`, the channel wired to the suit bus on Dec 3. The HAT has two MCP2515 chips, and the kernel names them in the order it finds them.
 - `exo-can1.service` is enabled and active.
 - The `ip -s -d link show can1` counters over the sniff window: bus-off, restarts, RX errors and overruns. Dec 3 had 33-101 RX overflows per run at about 3,200 frames/s, so warn on a rate, not on any overflow.
-- `~/embedded_2026/DEPLOYED_COMMIT` exists. Print the commit and deploy time, and fail if the md5 of `src/pi/pi_inference_loop.py` differs from `pi_inference_loop_md5` (edited on the Pi after the deploy).
+- `~/embedded_2026/DEPLOYED_COMMIT` exists and isn't `commit=incomplete`. Print the commit and deploy time, and fail if the md5 of `src/pi/pi_inference_loop.py` differs from `pi_inference_loop_md5` (edited on the Pi after the deploy).
 - Warn about other `pi_inference_loop*.py` files in `src/pi/`.
 - The Pi clock is synced (`timedatectl`), since the CSV logs and candump use it.
 - Print the model server's commit and whether it has uncommitted edits. On Dec 3 it was running one.

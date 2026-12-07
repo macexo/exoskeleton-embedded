@@ -53,6 +53,12 @@ target_md5() {
     fi
 }
 
+# Replace DEPLOYED_COMMIT on the target with the text on stdin
+write_record() {
+    cat > "$STAGE/record/DEPLOYED_COMMIT"
+    rsync -rlpc "$STAGE/record/" "$DEST"
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) DRY_RUN=1 ;;
@@ -99,21 +105,15 @@ if [ -n "$untracked" ]; then
     printf '%s\n' "$untracked" | sed 's/^/  /'
 fi
 
-# Export the commit to a staging folder and add DEPLOYED_COMMIT
+# Export the commit to a staging folder. DEPLOYED_COMMIT is staged on its own,
+# so it can be written after the files.
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
-chmod 755 "$STAGE"
+mkdir "$STAGE/files" "$STAGE/record"
+chmod 755 "$STAGE/files" "$STAGE/record"
 # shellcheck disable=SC2086
-git archive HEAD $PATHS | tar -x -C "$STAGE"
-expected=$(md5_of "$STAGE/$LOOP")
-{
-    echo "commit=$(git rev-parse HEAD)"
-    echo "subject=$(git log -1 --format=%s)"
-    echo "branch=$(git rev-parse --abbrev-ref HEAD)"
-    echo "committed=$(git log -1 --format=%cI)"
-    echo "deployed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "pi_inference_loop_md5=$expected"
-} > "$STAGE/DEPLOYED_COMMIT"
+git archive HEAD $PATHS | tar -x -C "$STAGE/files"
+expected=$(md5_of "$STAGE/files/$LOOP")
 
 echo "Deploying $(git rev-parse --short HEAD) ($(git log -1 --format=%s)) to $DEST"
 echo "pi_inference_loop.py md5 before:   $(target_md5)"
@@ -125,11 +125,18 @@ RSYNC_OPTS=(-rlpc --itemize-changes --exclude=__pycache__)
 if [ "$DRY_RUN" -eq 1 ]; then
     RSYNC_OPTS+=(--dry-run)
 fi
+
+# Until the copy is checked, DEPLOYED_COMMIT says it's incomplete, so an
+# interrupted deploy never names a commit the Pi doesn't fully have.
+if [ "$DRY_RUN" -eq 0 ]; then
+    echo "commit=incomplete, was deploying $(git rev-parse HEAD)" | write_record
+fi
+
 echo "Changed files:"
-rsync "${RSYNC_OPTS[@]}" "$STAGE/" "$DEST" | { grep -v '^\.' || true; }
+rsync "${RSYNC_OPTS[@]}" "$STAGE/files/" "$DEST" | { grep -v '^\.' || true; }
 
 # Pi-only scripts in the copied folders, such as hand-copied loops
-extra=$(rsync -rlpc --dry-run --itemize-changes --exclude=__pycache__ --delete "$STAGE/" "$DEST" \
+extra=$(rsync -rlpc --dry-run --itemize-changes --exclude=__pycache__ --delete "$STAGE/files/" "$DEST" \
     | sed -n 's/^\*deleting  *//p' | grep -E '^(src/pi|apis/can/python)/.*\.py$' | sort || true)
 if [ -n "$extra" ]; then
     echo "Kept on the target, not in this commit:"
@@ -144,4 +151,13 @@ fi
 after=$(target_md5)
 echo "pi_inference_loop.py md5 after:    $after"
 [ "$after" = "$expected" ] || die "md5 after the copy does not match the commit"
+
+{
+    echo "commit=$(git rev-parse HEAD)"
+    echo "subject=$(git log -1 --format=%s)"
+    echo "branch=$(git rev-parse --abbrev-ref HEAD)"
+    echo "committed=$(git log -1 --format=%cI)"
+    echo "deployed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "pi_inference_loop_md5=$expected"
+} | write_record
 echo "Done. DEPLOYED_COMMIT is in ${DEST%/}/"
