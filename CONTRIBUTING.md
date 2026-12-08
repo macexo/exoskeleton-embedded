@@ -1,374 +1,62 @@
-# Contributing to McMaster Exoskeleton Embedded Repository
+# Contributing
 
-## Table of Contents
-- [Code of Conduct](#code-of-conduct)
+This code drives motors on a person, so every change goes through a pull request that a software lead approves.
 
-- [Getting Started](#getting-started)
+## Where things are
 
-- [Development Workflow](#development-workflow)
+| Folder | What's in it |
+| --- | --- |
+| `src/stm32/joint-controller/` | Firmware on the suit's joint boards |
+| `src/pi/` | Code on the suit's Raspberry Pi |
+| `apis/` | Shared CAN, motor and sensor code |
+| `data/` | Logs from suit tests |
+| `testing/`, `workshops/` | Bench experiments and learning exercises, which don't run on the suit |
 
-- [Coding Standards](#coding-standards)
+Before changing motor, CAN or sensor code, read the [Pi README](src/pi/README.md) and the [joint controller README](src/stm32/joint-controller/README.md).
 
-- [Commit Guidelines](#commit-guidelines)
+## Making a change
 
-- [Pull Request Process](#pull-request-process)
+1. **Pick an issue** and assign yourself. If there isn't one, ask a lead.
+2. **Start a branch** from the latest `main`:
 
-- [Testing](#testing)
+   ```bash
+   git switch main
+   git pull
+   git switch -c fix/pi-stale-imu
+   ```
 
-- [Documentation](#documentation)
+3. **Commit in small steps,** then push your branch:
 
+   ```bash
+   git push -u origin fix/pi-stale-imu
+   ```
 
-## Getting Started
+4. **Open a pull request.** If you're stuck or want early feedback, open it as a draft.
+5. **Wait for the checks.** GitHub compiles the firmware and looks for syntax errors in the Pi code. If a check fails, open it to see why, fix it, and push again.
+6. **Get it reviewed.** Make any fixes as new commits. Once a software lead approves, it can be merged.
 
-### Setting Up Development Environment
-<!-- TODO: Add specific setup instructions -->
+## Names
 
-1. Clone the repository:
+- **Branches:** `type/short-description`, such as `fix/pi-stale-imu`.
+- **Commits and pull requests:** `type(area): what it does`, such as `fix(pi): stop when imu data is stale`.
 
-```bash
+| Type | Use it for |
+| --- | --- |
+| `feat` | Something new |
+| `fix` | Fixing a bug |
+| `docs` | Documentation |
+| `refactor` | Cleaning up code without changing what it does |
+| `chore` | Anything else |
 
-git clone https://github.com/McMaster-Exoskeleton/exoskeleton-embedded.git
+## Safety
 
-cd exoskeleton-embedded
+- **Don't loosen a limit or a stop** unless that's what the issue asks for. That covers torque, current, timeouts, emergency stops and checks for old data.
+- **Change both ends.** The firmware and the Pi have to agree on every CAN message, unit and joint number.
+- **Say what you ran it on:** your computer, the bench or the suit.
+- **Keep private things out.** This repo is public, so no passwords, Pi login details or personal information about pilots.
 
-```
+## Firmware
 
-  
-
-2.  <!-- TODO: Add build system setup instructions -->
-
-- Configure build system (TBD)
-
-- Install dependencies (TBD)
-
-- Set up hardware connections (Document with wiring to be created)
-
-  
-
-3.  <!-- TODO: Add verification steps -->
-
-- Verify build process
-
-- Test hardware communication
-
-  
-
-## Development Workflow
-
-  
-
-### Branch Naming Convention
-
-  
-
-<!-- TODO: Customize branch naming convention -->
-
--  `feature/description` - New features
-
--  `bugfix/description` - Bug fixes
-
--  `refactor/description` - Code refactoring
-
--  `docs/description` - Documentation updates
-
--  `test/description` - Test additions/updates
-
-  
-
-### Creating a Branch
-
-  
-
-```bash
-
-git  checkout  -b  feature/your-feature-name
-
-```
-
-  
-
-## Coding Standards
-
-  
-
-### C++ Style Guide
-
-  
-
-<!-- TODO: Specify your C++ standard and style preferences -->
-
--  **Naming Conventions**:
-
-- Classes: `PascalCase` (e.g., `MotorController`)
-
-- Functions: `camelCase` (e.g., `readSensor()`)
-
-- Variables: `snake_case` or `camelCase` (be consistent)
-
-- Constants: `UPPER_SNAKE_CASE` (e.g., `MAX_MOTORS`)
-
-- Private members: `snake_case_` with trailing underscore
-
-  
-
-### Code Formatting
-
-  
-
-<!-- TODO: Specify formatting tool and configuration -->
-
-- Use consistent indentation ( indent within loops, conditional statements, classes, structs, etc.)
-
-- Maximum line length: 100 characters
-
-  
-
-### Documentation
-
-- Include `@brief`, `@param`, `@return` tags where applicable
-
-- Keep documentation for each class and it's methods in their respective file
-
-- Keep comments up-to-date with code changes
-
-  
-
-### Example
-
-  
-
-```cpp
-
-/**
-
-* @brief Read sensor data from specified sensor
-
-* @param  sensor_id Sensor identifier (0 to MAX_SENSORS-1)
-
-* @param  data Pointer to data buffer to fill
-
-* @return true if read successful, false otherwise
-
-*/
-
-bool  readSensor(uint8_t  sensor_id, SensorData*  data);
-
-```
-
-  
-
-## Commit Guidelines
-
-  
-
-### Commit Message Format
-
-  
-
-<!-- TODO: Customize commit message format -->
-
-Follow conventional commits format:
-
-  
-
-```
-
-<type>(<scope>): <subject>
-
-  
-
-<body>
-
-  
-
-<footer>
-
-```
-
-  
-
-**Types**:
-
--  `feat`: New feature
-
--  `fix`: Bug fix
-
--  `docs`: Documentation changes
-
--  `style`: Code style changes (formatting, etc.)
-
--  `refactor`: Code refactoring
-
--  `test`: Test additions/updates
-
--  `chore`: Build process or auxiliary tool changes
-
-  
-
-**Examples**:
-
-```
-
-feat(motors): add position control mode
-
-  
-
-Implement PID position control for motor drivers with configurable
-
-gains and limits.
-
-  
-
-Closes #123
-
-```
-
-  
-
-```
-
-fix(canbus): handle extended frame format correctly
-
-  
-
-Fix bug where extended CAN frames were not being parsed correctly,
-
-causing message loss.
-
-```
-
-  
-
-## Pull Request Process
-
-  
-
-1.  **Update Documentation**: Ensure all code changes are documented
-
-2.  **Update Tests**: Add or update tests for new functionality
-
-3.  **Check Build**: Ensure code compiles without warnings
-
-4.  **Test Hardware**: Test on actual hardware if applicable
-
-5.  **Create PR**:
-
-- Use descriptive title
-
-- Reference related issues
-
-- Describe changes in detail
-
-- Include testing instructions
-
-  
-
-### PR Checklist
-
-  
-
-<!-- TODO: Customize checklist -->
-
-- [ ] Code follows style guidelines
-
-- [ ] Self-review completed
-
-- [ ] Comments added for complex code
-
-- [ ] Documentation updated
-
-- [ ] No new warnings generated
-
-- [ ] Hardware tested (if applicable)
-
-- [ ] Tests added/updated
-
-- [ ] All tests pass
-
-  
-
-## Testing
-
-  
-
-### Unit Testing
-
-  
-
-<!-- TODO: Specify testing framework and approach -->
-
-- Use appropriate testing framework for embedded code
-
-- Test individual functions and classes
-
-- Mock hardware dependencies where possible
-
-  
-
-### Hardware Testing
-
-  
-
-<!-- TODO: Specify hardware testing requirements -->
-
-- Test on target hardware before submitting PR
-
-- Document hardware configuration used
-
-- Include test results in PR description
-
-  
-
-### Test Coverage
-
-  
-
-<!-- TODO: Specify coverage requirements -->
-
-- Aim for high test coverage on critical code paths
-
-- Focus on safety-critical functions
-
-  
-
-## Documentation
-
-  
-
-### Code Documentation
-
-  
-
-- Create API documentation
-
-- Keep README.md updated with build and usage instructions
-
-- Document hardware requirements and connections
-
-  
-
-### Inline Comments
-
-  
-
-- Explain "why" not "what" in comments
-
-- Document hardware-specific workarounds
-
-- Note timing constraints and real-time requirements
-
-  
-
-## Hardware-Specific Guidelines
-The following will be filled out as requirements become more clear
-  
-
-<!-- TODO: Add hardware-specific guidelines -->
-
--  **Target Platform**: <!-- Specify (e.g., STM32F4, ESP32, etc.) -->
-
--  **Real-time Constraints**: <!-- Document timing requirements -->
-
--  **Memory Constraints**: <!-- Document memory limitations -->
-
--  **Safety Considerations**: <!-- Document safety-critical aspects -->
+- Import only the folder that contains the `.project` file into STM32CubeIDE.
+- Keep your code between the `USER CODE BEGIN` and `USER CODE END` comments. CubeMX erases anything outside them.
+- To change a pin, clock or peripheral, edit the `.ioc` file in CubeMX.

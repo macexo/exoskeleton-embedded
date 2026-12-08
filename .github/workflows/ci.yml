@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: Joint firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the ARM compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi
+
+      - name: Left hip
+        run: .github/scripts/compile-firmware.sh src/stm32/joint-controller -DNODE_ID=CAN_NODE_LEFT_HIP
+
+      - name: Right hip
+        run: .github/scripts/compile-firmware.sh src/stm32/joint-controller -DNODE_ID=CAN_NODE_RIGHT_HIP
+
+      - name: Left knee
+        run: .github/scripts/compile-firmware.sh src/stm32/joint-controller -DNODE_ID=CAN_NODE_LEFT_KNEE
+
+      - name: Right knee
+        run: .github/scripts/compile-firmware.sh src/stm32/joint-controller -DNODE_ID=CAN_NODE_RIGHT_KNEE
+
+  pi:
+    name: Pi code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11" # what the Pi runs
+
+      - name: Check for syntax errors
+        run: python3 -m compileall -q src/pi apis/can/python
