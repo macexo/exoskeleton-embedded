@@ -20,6 +20,9 @@ python3 src/pi/pi_inference_loop.py can1 0.2 --allow-degraded
 
 Only run one torque-producing Pi script at a time.
 
+To put this code on the suit Pi and bring `can1` up at boot, use
+[`deploy/`](deploy/README.md) instead of copying files by hand.
+
 ## Manual console
 
 `pi_imu_torque.py` is the manual motor + V3 IMU bench console, brought over
