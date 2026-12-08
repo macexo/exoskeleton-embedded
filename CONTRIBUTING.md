@@ -32,7 +32,7 @@ Before changing motor, CAN or sensor code, read the [Pi README](src/pi/README.md
    ```
 
 4. **Open a pull request.** If you're stuck or want early feedback, open it as a draft.
-5. **Wait for the check.** GitHub compiles the firmware and looks for syntax errors in the Pi code. If it fails, open the check to see why, fix it, and push again.
+5. **Wait for the checks.** GitHub compiles the firmware and looks for syntax errors in the Pi code. If a check fails, open it to see why, fix it, and push again.
 6. **Get it reviewed.** Make any fixes as new commits. Once a software lead approves, it can be merged.
 
 ## Names

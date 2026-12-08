@@ -9,9 +9,28 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  firmware:
+    name: Firmware (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: left hip
+            project: joint-controller
+            flags: -DNODE_ID=CAN_NODE_LEFT_HIP
+          - part: right hip
+            project: joint-controller
+            flags: -DNODE_ID=CAN_NODE_RIGHT_HIP
+          - part: left knee
+            project: joint-controller
+            flags: -DNODE_ID=CAN_NODE_LEFT_KNEE
+          - part: right knee
+            project: joint-controller
+            flags: -DNODE_ID=CAN_NODE_RIGHT_KNEE
+          - part: torque controller
+            project: torque-controller
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,19 +41,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi
 
-      - name: Compile the joint controller for each joint
-        run: |
-          for joint in LEFT_HIP RIGHT_HIP LEFT_KNEE RIGHT_KNEE; do
-            echo "== $joint"
-            .github/scripts/compile-firmware.sh src/stm32/joint-controller "-DNODE_ID=CAN_NODE_$joint"
-          done
+      - name: Compile
+        run: .github/scripts/compile-firmware.sh src/stm32/${{ matrix.project }} ${{ matrix.flags }}
 
-      - name: Compile the torque controller
-        run: .github/scripts/compile-firmware.sh src/stm32/torque-controller
+  pi:
+    name: Pi code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11" # what the Pi runs
 
-      - name: Check the Pi code for syntax errors
+      - name: Check for syntax errors
         run: python3 -m compileall -q src/pi apis/can/python
+
+  # Passes only if everything above passed, so the merge rule needs just this one.
+  check:
+    if: always()
+    needs: [firmware, pi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1
