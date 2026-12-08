@@ -31,6 +31,14 @@ In the inference loop, `start` is refused until `reset` has been sent:
 While running, the loop stops with `[LATCHED]` if a board's setpoint stays at
 0 A while it is sent at least 1 Nm for 0.5 s.
 
+Every stop of a live run sends zero torque to every joint about every 50 ms for
+3 s, or until the next `start`. Quitting waits for it to finish. This is for a
+board that reboots while its motor is pushing:
+- It comes back not knowing it was pushing, so its 200 ms command timeout never
+  runs. The zeros stop its motor once it is back on the bus.
+- If it isn't back within 3 s, only the motor driver's own timeout is left, and
+  nobody has measured that.
+
 Only run one torque-producing Pi script at a time.
 
 ## Manual console
@@ -108,9 +116,9 @@ feedback or IMUs fresh. Compare `<joint>_current_setpoint_a` with
 ### Degraded bench runs
 
 By default a missing or stale IMU or encoder stops the loop and sends zero
-torque to every joint, without ESTOP; the firmware's 200 ms command timeout is
-the backstop. A motor reporting an error still broadcasts ESTOP. This is the
-behaviour for real tests: a missing input is never zero-filled while torque is sent.
+torque to every joint, without ESTOP. A motor reporting an error still
+broadcasts ESTOP. This is the behaviour for real tests: a missing input is
+never zero-filled while torque is sent.
 
 `--imu-only left_knee,right_knee` is for joints whose motors are off on
 purpose. Those joints need a live IMU but no encoder; their angle is always

@@ -65,6 +65,7 @@ class SafetyTest(unittest.TestCase):
             patch.object(loop, "ALLOW_DEGRADED", False),
             patch.object(loop, "DRY_RUN", False),
             patch.object(loop, "ASSIST_SCALE", 0.2),
+            patch.object(loop, "ZERO_HOLD_S", 0.0),  # only the zero sent at exit, so frame counts are exact
             patch.object(loop, "input_after_s", 0.0),
             patch.object(loop, "imu_receiver", loop.can_v3.ImuReceiver()),
         )

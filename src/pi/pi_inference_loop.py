@@ -22,6 +22,9 @@ The REPL only exposes operator-level commands:
     watch    - live view redrawn in place until Enter; a typed command then runs
     quit     - exit (broadcasts ESTOP first)
 
+Every stop of a live run sends zero torque to every joint for 3 s, or until the
+next `start`. Quitting waits for it.
+
 Background threads print through say(): on a terminal each message lands above
 the prompt and the typed text is redrawn; repeats fold into one summary. The
 loop prints nothing while healthy; use status or watch to see it running.
@@ -298,6 +301,17 @@ stale_drops         = {nid: 0 for nid in NODES}
 LATCH_TORQUE_NM        = 1.0
 LATCH_HOLD_S           = 0.5
 LATCH_SETPOINT_FRESH_S = 0.1   # setpoint frames arrive at 100 Hz per board
+
+# ── Zero torque after a stop ──
+# Every stop sends zero torque to every joint, then a background thread repeats
+# it. A hip board that reboots under torque misses the first one: it is off the
+# bus for 0.53 s (left) or 1.03 s (right), Dec 3. It comes back not knowing it was
+# pushing, so it tells its motor nothing, and its 200 ms timeout never runs,
+# until a command arrives.
+ZERO_REPEAT_S = 0.05
+ZERO_HOLD_S   = 3.0
+zero_thread:    threading.Thread | None = None
+zero_stop_evt   = threading.Event()   # set by `start`, so no zero lands in a new run
 
 # ── Loop state ──
 loop_thread:    threading.Thread | None = None
@@ -961,6 +975,35 @@ def ramp_gate_gain(gain: float, gated: bool) -> float:
     return min(1.0, gain + 1.0 / (HIP_GATE_RAMP_UP_S * CONTROL_HZ))
 
 
+def send_zero_torque(bus: can.Bus):
+    """Send zero torque to every joint; a failed send never skips the others."""
+
+    for nid in OUTPUT_NODE_ORDER:
+        try:
+            can_motor.send_torque_cmd(bus, nid, 0.0)
+        except (OSError, can.CanError):
+            pass
+
+
+def repeat_zero_torque(bus: can.Bus):
+    """Background thread: repeat zero torque for ZERO_HOLD_S after a stop, or until the next `start`."""
+
+    end = time.monotonic() + ZERO_HOLD_S
+
+    while (not zero_stop_evt.wait(ZERO_REPEAT_S) and time.monotonic() < end):
+        send_zero_torque(bus)
+
+
+def start_zero_torque(bus: can.Bus):
+    """Send zero torque now and keep repeating it, without holding up the loop's exit (`reset` waits for it)."""
+
+    global zero_thread
+    send_zero_torque(bus)
+    zero_stop_evt.clear()
+    zero_thread = threading.Thread(target=repeat_zero_torque, args=(bus,), daemon=True)
+    zero_thread.start()
+
+
 def control_loop(bus: can.Bus):
     period = CONTROL_PERIOD_S
     next_tick = time.monotonic()
@@ -1240,11 +1283,8 @@ def control_loop(bus: can.Bus):
     finally:
         # Always zero torques on exit (skip in dry-run -- we never sent any).
         if not DRY_RUN:
-            for nid in OUTPUT_NODE_ORDER:
-                try:
-                    can_motor.send_torque_cmd(bus, nid, 0.0)
-                except can.CanError:
-                    pass
+            start_zero_torque(bus)
+
         with loop_state_lock:
             loop_stats["running"] = False
         say("[loop] stopped"
@@ -1474,11 +1514,13 @@ def stop_for_latch(nid: int):
 def stop_for_dropout(bus: can.Bus, nids, what: str):
     """Dropout with a pilot: stop the loop without ESTOP; its exit sends zero torque to every joint.
 
-    No input is zero-filled while torque is sent. The firmware command timeout
-    stops each motor if a zero frame is lost. A joint with a motor needs `reset`
-    before the next start, because its board may have rebooted mid-stride and
-    zeroed its angle there; an --imu-only joint does not. A motor reporting an
-    error is a real fault and still trips ESTOP.
+    No input is zero-filled while torque is sent. If a zero frame is lost, the
+    board's 200 ms command timeout stops its motor, unless the board rebooted:
+    then the repeated zeros do, once it is back (see ZERO_HOLD_S). If it stays
+    dead, only the motor driver's own timeout is left. A joint with a motor needs
+    `reset` before the next start, because its board may have rebooted mid-stride
+    and zeroed its angle there; an --imu-only joint does not. A motor reporting
+    an error is a real fault and still trips ESTOP.
     """
 
     faulted = sorted(NODES[nid] for nid in nids if motor_faulted(nid))
@@ -1550,6 +1592,18 @@ def cmd_start(bus: can.Bus):
             print("ESTOP is latched locally; send reset, then collect fresh input before restart")
             return
         loop_stop_evt.clear()
+
+    # End the last stop's zeros before this run can send torque.
+    zero_stop_evt.set()
+
+    if zero_thread is not None:
+        zero_thread.join(timeout=1.0)
+
+        if zero_thread.is_alive():
+            print("start refused: still sending zero torque from the last stop; try again")
+
+            return
+
     if (ALLOW_DEGRADED and not DRY_RUN):
         print(DEGRADED_TORQUE_WARNING)
 
@@ -1565,14 +1619,20 @@ def cmd_start(bus: can.Bus):
 
 
 def cmd_estop(bus: can.Bus):
-    estop_latched.set()
-    loop_stop_evt.set()
-    require_reset("ESTOP sent by estop")
+    # ESTOP goes out before the loop is told to stop, so it is ahead of the loop's zeros.
+    error = None
+
     try:
         can_system.send_estop(bus, can_common.NODE_PI)
-        print("ESTOP broadcast sent")
     except can.CanError as e:
-        print(f"ESTOP send failed: {e}")
+        error = e
+    finally:
+        estop_latched.set()
+        loop_stop_evt.set()
+        require_reset("ESTOP sent by estop")
+
+    print("ESTOP broadcast sent" if error is None else f"ESTOP send failed: {error}")
+
     if loop_thread is not None and loop_thread.is_alive():
         loop_thread.join(timeout=1.0)
 
@@ -2158,14 +2218,23 @@ def main():
     except KeyboardInterrupt:
         print("\nCtrl+C: sending ESTOP...")
     finally:
-        loop_stop_evt.set()
-        log_stop_evt.set()
+        # ESTOP goes out before the loop is told to stop, so it is ahead of the loop's zeros.
         try:
             can_system.send_estop(bus, can_common.NODE_PI)
         except can.CanError:
             pass
+        finally:
+            loop_stop_evt.set()
+            log_stop_evt.set()
+
         if loop_thread is not None and loop_thread.is_alive():
             loop_thread.join(timeout=1.0)
+
+        # The zeros need the bus, so let them finish before closing it.
+        if (zero_thread is not None and zero_thread.is_alive()):
+            print(f"Sending zero torque for up to {ZERO_HOLD_S:.0f} s before closing CAN...")
+            zero_thread.join(timeout=ZERO_HOLD_S + 1.0)
+
         close_can(bus, listener)
 
 
