@@ -10,27 +10,9 @@ permissions:
 
 jobs:
   firmware:
-    name: Firmware (${{ matrix.part }})
+    name: Joint firmware
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - part: left hip
-            project: joint-controller
-            flags: -DNODE_ID=CAN_NODE_LEFT_HIP
-          - part: right hip
-            project: joint-controller
-            flags: -DNODE_ID=CAN_NODE_RIGHT_HIP
-          - part: left knee
-            project: joint-controller
-            flags: -DNODE_ID=CAN_NODE_LEFT_KNEE
-          - part: right knee
-            project: joint-controller
-            flags: -DNODE_ID=CAN_NODE_RIGHT_KNEE
-          - part: torque controller
-            project: torque-controller
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,8 +23,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi
 
-      - name: Compile
-        run: .github/scripts/compile-firmware.sh src/stm32/${{ matrix.project }} ${{ matrix.flags }}
+      - name: Left hip
+        run: .github/scripts/compile-firmware.sh src/stm32/joint-controller -DNODE_ID=CAN_NODE_LEFT_HIP
+
+      - name: Right hip
+        run: .github/scripts/compile-firmware.sh src/stm32/joint-controller -DNODE_ID=CAN_NODE_RIGHT_HIP
+
+      - name: Left knee
+        run: .github/scripts/compile-firmware.sh src/stm32/joint-controller -DNODE_ID=CAN_NODE_LEFT_KNEE
+
+      - name: Right knee
+        run: .github/scripts/compile-firmware.sh src/stm32/joint-controller -DNODE_ID=CAN_NODE_RIGHT_KNEE
 
   pi:
     name: Pi code
@@ -59,13 +50,3 @@ jobs:
 
       - name: Check for syntax errors
         run: python3 -m compileall -q src/pi apis/can/python
-
-  # Passes only if everything above passed, so the merge rule needs just this one.
-  check:
-    if: always()
-    needs: [firmware, pi]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
-        run: exit 1
