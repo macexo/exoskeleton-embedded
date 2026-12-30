@@ -164,6 +164,20 @@ Bytes 4-5: gz (int16, scaled x 100)  — deg/s
 
 Direction: STM32 → Pi.
 
+### HEARTBEAT (DLC: 8)
+
+```
+Byte 0:    e-stop latched (uint8)          
+Byte 1:    flashed motor id  (uint8)       
+Byte 2:    flashed current limit (uint8, scaled x 10)   — amps
+                e.g., 150 = 15.0 A
+Byte 3:    imu_read_errors (uint8)          
+Byte 4:    can_pairs_dropped (uint8)       
+Bytes 5-6: board uptime (uint16)                        — seconds
+Byte 7:    seq (uint8)                                  
+
+```
+
 ---
 
 ## C API Reference (STM32)
