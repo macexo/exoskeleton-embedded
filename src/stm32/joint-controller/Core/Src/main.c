@@ -129,6 +129,7 @@ static void imu_init(void);
 static void imu_stream(void);
 static void imu_pack_frame(uint8_t *out, uint16_t sequence, const int16_t *axes);
 static HAL_StatusTypeDef CAN_Send_Frame(uint32_t id, const uint8_t *data);
+static int can_send_heartbeat();
 
 /* USER CODE END PFP */
 
@@ -472,6 +473,26 @@ static HAL_StatusTypeDef CAN_Send_Frame(uint32_t id, const uint8_t *data)
   return (can_last_tsr & txok_bit) ? HAL_OK : HAL_ERROR;
 }
 
+/**
+  * @brief  Sends a heartbeat message (8 bytes). Message includes estop status, 
+  *         motor ID, current limit, IMU read error count, dropped CAN pairs 
+  *         count, uptime and a sequence number for detecting missed heartbeats.
+  *
+  * @retval 1 if the heartbeat was sent successfully, 0 otherwise.
+  */
+static int can_send_heartbeat()
+{
+  uint16_t uptime = (uint16_t)(HAL_GetTick()/1000);
+  static uint8_t seq = 0;
+
+  uint8_t data[8] = {estop_latched, JOINT_MOTOR_ID, (uint8_t)(CURRENT_LIMIT_A*10.0f), (uint8_t)imu_read_errors, (uint8_t)can_pairs_dropped};
+  data[5] = (uint8_t)uptime;
+  data[6] = (uint8_t)(uptime >> 8);
+  data[7] = data[7] = seq++;
+
+  return can_send_std(CAN_BUILD_ID(CAN_MSG_HEARTBEAT, node_id, CAN_NODE_PI), data, 8);
+}
+
 
 /* USER CODE END 0 */
 
@@ -539,6 +560,12 @@ int main(void)
 
     motor_service();
     if (!reset_pending) imu_stream();
+    
+    static uint32_t last_heartbeat_tick = 0;
+    if (!reset_pending && HAL_GetTick() - last_heartbeat_tick >= 500) {
+        last_heartbeat_tick = HAL_GetTick();
+        can_send_heartbeat();
+    }
   }
   /* USER CODE END 3 */
 }
